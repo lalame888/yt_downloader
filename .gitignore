@@ -3,6 +3,9 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+build/
+release/
+release.zip
 
 downloads/
 *.ffmpeg.log

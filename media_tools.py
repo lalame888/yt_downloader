@@ -37,6 +37,27 @@ TRANSLATE_LANGS = [
     ("auto", "自動判斷"),
 ]
 
+TARGET_LANGS = [
+    ("zh-TW", "繁體中文"),
+    ("zh-CN", "簡體中文"),
+    ("en", "英文"),
+    ("ja", "日文"),
+    ("ko", "韓文"),
+    ("es", "西班牙文"),
+    ("fr", "法文"),
+    ("de", "德文"),
+    ("th", "泰文"),
+    ("vi", "越南文"),
+    ("id", "印尼文"),
+    ("pt", "葡萄牙文"),
+]
+
+_LANG_CODE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
+_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,80})?$")
+_GENERATED_SUFFIX = re.compile(
+    r"\.[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?(?:\+[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)?$"
+)
+
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _TS = re.compile(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -65,6 +86,60 @@ class Cue:
     end: float
     text: str
     translated: str = ""
+
+
+@dataclass
+class EnvReport:
+    ok: bool
+    lines: list[str]
+    fix: str = ""
+    requirement: str = ""
+
+    @property
+    def summary(self) -> str:
+        body = "\n".join(self.lines)
+        if self.fix:
+            return f"{body}\n\n{self.fix}"
+        return body
+
+
+def match_code(text: str, pairs: list[tuple[str, str]], *, allow_custom: bool = False) -> str | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for code, label in pairs:
+        if raw == label or raw.lower() == code.lower():
+            return code
+    if allow_custom and _LANG_CODE.fullmatch(raw):
+        return raw
+    return None
+
+
+def match_model(text: str) -> str | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for code, label in WHISPER_MODELS:
+        if raw == label or raw == code:
+            return code
+    candidate = Path(raw).expanduser()
+    if candidate.exists():
+        return str(candidate)
+    if _MODEL_ID.fullmatch(raw):
+        return raw
+    return None
+
+
+def language_label(code: str, pairs: list[tuple[str, str]]) -> str:
+    for item, label in pairs:
+        if item.lower() == code.lower():
+            return label
+    return code
+
+
+def _file_lang(code: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "-", code).strip("-")
+    return cleaned or "lang"
 
 
 @dataclass
@@ -503,11 +578,53 @@ def write_srt(path: Path, cues: list[Cue], mode: str = "original") -> None:
     temp.replace(path)
 
 
+def runtime_dir() -> Path:
+    import sys
+
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def resource_path(name: str) -> Path:
+    import sys
+
+    bases = [Path(__file__).resolve().parent, runtime_dir()]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bases.insert(0, Path(meipass))
+    for base in bases:
+        candidate = base / name
+        if candidate.is_file():
+            return candidate
+    return bases[0] / name
+
+
+def local_packages_dir() -> Path | None:
+    import sys
+
+    if not getattr(sys, "frozen", False):
+        return None
+    return runtime_dir() / "py_packages"
+
+
+def _activate_local_packages() -> None:
+    import sys
+
+    folder = local_packages_dir()
+    if folder is None or not folder.is_dir():
+        return
+    text = str(folder)
+    if text not in sys.path:
+        sys.path.insert(0, text)
+
+
 def _enable_cuda_dlls() -> None:
     """把 pip 安裝的 CUDA 程式庫加進搜尋路徑，否則 ctranslate2 找不到 cublas。"""
     import os
     import sys
 
+    _activate_local_packages()
     path = os.environ.get("PATH", "")
     known = {item.lower() for item in path.split(os.pathsep) if item}
     for entry in sys.path:
@@ -561,6 +678,210 @@ def _patch_pyav_open() -> None:
 
     open_compat._yt_metadata_compat = True
     av.open = open_compat
+
+
+def _missing_cuda_libraries() -> list[str]:
+    import ctypes
+    import sys
+
+    if sys.platform != "win32":
+        return []
+    missing = []
+    for name in ("cublas64_12.dll", "cublasLt64_12.dll", "cudnn64_9.dll"):
+        try:
+            ctypes.WinDLL(name)
+        except OSError:
+            missing.append(name)
+    return missing
+
+
+def _pip_command() -> list[str]:
+    import shutil
+    import sys
+
+    if not getattr(sys, "frozen", False):
+        return [sys.executable, "-m", "pip"]
+    py = shutil.which("py")
+    if py:
+        return [py, "-3", "-m", "pip"]
+    python = shutil.which("python")
+    if python and Path(python).resolve() != Path(sys.executable).resolve():
+        return [python, "-m", "pip"]
+    raise RuntimeError("找不到 Python，無法自動安裝。請先安裝 Python 3.11 或以上，並確認命令 py 或 python 可用。")
+
+
+def ensure_runtime() -> int:
+    """啟動器使用。缺套件或顯示卡程式庫時直接安裝，成功回傳 0。"""
+
+    def log(message: str, to_log: bool = True):
+        print(message, flush=True)
+
+    try:
+        for _ in range(2):
+            ready = check_whisper_environment()
+            for line in ready.lines:
+                print(line, flush=True)
+            if ready.ok:
+                print("環境已就緒。", flush=True)
+                return 0
+            if not ready.requirement:
+                if ready.fix:
+                    print(ready.fix, flush=True)
+                return 1
+            print(f"需要安裝 {ready.requirement}", flush=True)
+            install_requirements(ready.requirement, log)
+        ready = check_whisper_environment()
+        for line in ready.lines:
+            print(line, flush=True)
+        if ready.ok:
+            print("環境已就緒。", flush=True)
+            return 0
+        if ready.fix:
+            print(ready.fix, flush=True)
+        return 1
+    except Exception as exc:
+        print(f"安裝失敗：{exc}", flush=True)
+        return 1
+
+
+def install_requirements(filename: str, on_progress, stop_event: threading.Event | None = None) -> None:
+    """安裝 requirements.txt 或 requirements-gpu.txt。打包後的程式會裝到執行檔旁邊的 py_packages。"""
+    if filename not in {"requirements.txt", "requirements-gpu.txt"}:
+        raise RuntimeError(f"無法安裝這個檔案：{filename}")
+    req = resource_path(filename)
+    if not req.is_file():
+        raise RuntimeError(f"找不到 {filename}")
+    _check_stop(stop_event)
+    cmd = _pip_command() + ["install", "--disable-pip-version-check", "-r", str(req)]
+    target = local_packages_dir()
+    if target is not None:
+        target.mkdir(parents=True, exist_ok=True)
+        insert_at = cmd.index("install") + 1
+        cmd[insert_at:insert_at] = ["--target", str(target)]
+    _emit(on_progress, "開始安裝：" + " ".join(cmd))
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        creationflags=_NO_WINDOW,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    keep = ("collecting", "downloading", "installing", "successfully", "error", "requirement already")
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            _check_stop(stop_event)
+            text = line.strip()
+            if not text:
+                continue
+            _emit(on_progress, text, text.lower().startswith(keep) or "error" in text.lower())
+        code = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    if stop_event is not None and stop_event.is_set():
+        raise JobStopped("已停止")
+    if code != 0:
+        raise RuntimeError(f"安裝沒有完成（結束代碼 {code}）。請看上面的訊息。")
+    _activate_local_packages()
+    _enable_cuda_dlls()
+    _emit(on_progress, "安裝完成。")
+
+
+def check_whisper_environment() -> EnvReport:
+    """辨識開始前確認套件、聲音解碼和顯示卡程式庫。不下載模型。"""
+    _activate_local_packages()
+    lines: list[str] = []
+    missing_packages: list[str] = []
+    for module, pip_name in (
+        ("faster_whisper", "faster-whisper"),
+        ("ctranslate2", "ctranslate2"),
+        ("av", "av"),
+        ("imageio_ffmpeg", "imageio-ffmpeg"),
+    ):
+        try:
+            __import__(module)
+        except ImportError:
+            missing_packages.append(pip_name)
+    if missing_packages:
+        names = "、".join(missing_packages)
+        return EnvReport(
+            False,
+            [f"缺少套件：{names}"],
+            "開始轉字幕時可以選擇現在安裝，或在專案資料夾執行：\npip install -r requirements.txt",
+            "requirements.txt",
+        )
+
+    _patch_pyav_open()
+    import av
+
+    try:
+        av.open("__yt_env_check_missing__.wav", mode="r", metadata_errors="ignore")
+    except TypeError as exc:
+        if "metadata_errors" in str(exc):
+            return EnvReport(
+                False,
+                ["PyAV 無法開啟聲音檔。"],
+                "開始轉字幕時可以選擇現在安裝，或在專案資料夾執行：\npip install -U faster-whisper av",
+                "requirements.txt",
+            )
+    except Exception:
+        pass
+    lines.append("聲音解碼：可用")
+
+    try:
+        ffmpeg_exe()
+        lines.append("ffmpeg：可用")
+    except Exception as exc:
+        return EnvReport(
+            False,
+            lines + [f"找不到 ffmpeg：{exc}"],
+            "開始轉字幕時可以選擇現在安裝，或在專案資料夾執行：\npip install -r requirements.txt",
+            "requirements.txt",
+        )
+
+    import ctranslate2
+
+    _enable_cuda_dlls()
+    try:
+        gpu_count = int(ctranslate2.get_cuda_device_count() or 0)
+    except Exception as exc:
+        gpu_count = 0
+        lines.append(f"無法確認顯示卡（{exc}），辨識會改用 CPU。")
+
+    if gpu_count <= 0:
+        lines.append("沒有 NVIDIA 顯示卡，辨識會使用 CPU，長影片會慢很多。")
+        lines.append("環境檢查通過。第一次辨識才會下載你選的模型。")
+        return EnvReport(True, lines)
+
+    lines.append(f"NVIDIA 顯示卡：{gpu_count} 張")
+    missing_dll = _missing_cuda_libraries()
+    if missing_dll:
+        names = "、".join(missing_dll)
+        lines.append(f"顯示卡程式庫缺少：{names}")
+        return EnvReport(
+            False,
+            lines,
+            "這台電腦有 NVIDIA 顯示卡，但 CUDA 程式庫還沒裝好，辨識一開始就會失敗。\n"
+            "開始轉字幕時可以選擇現在安裝。顯示卡程式庫約 1GB，需要一些時間。",
+            "requirements-gpu.txt",
+        )
+    try:
+        kinds = ctranslate2.get_supported_compute_types("cuda")
+        lines.append("顯示卡計算：" + "、".join(sorted(kinds)))
+    except Exception as exc:
+        lines.append(f"顯示卡無法使用：{exc}")
+        return EnvReport(
+            False,
+            lines,
+            "開始轉字幕時可以選擇現在安裝顯示卡程式庫。",
+            "requirements-gpu.txt",
+        )
+    lines.append("環境檢查通過。第一次辨識才會下載你選的模型。")
+    return EnvReport(True, lines)
 
 
 def _load_whisper(model_size: str, on_progress):
@@ -671,7 +992,16 @@ def transcribe_source(
     skip_existing: bool,
     on_progress,
     stop_event: threading.Event | None = None,
+    *,
+    skip_env_check: bool = False,
 ) -> Path:
+    if not skip_env_check:
+        _emit(on_progress, "正在檢查語音辨識環境...")
+        ready = check_whisper_environment()
+        for line in ready.lines:
+            _emit(on_progress, line)
+        if not ready.ok:
+            raise RuntimeError(ready.summary)
     if is_url:
         _emit(on_progress, "正在讀取影片標題...")
         _check_stop(stop_event)
@@ -730,7 +1060,7 @@ def _unpack_marked(translated: str, count: int) -> list[str] | None:
     return [found[index] for index in range(1, count + 1)]
 
 
-def _translate_request(text: str, source: str) -> str:
+def _translate_request(text: str, source: str, target: str) -> str:
     """免金鑰的 Google 翻譯。網頁版爬蟲常被擋，改走同一套翻譯的 JSON 介面。"""
     requests = _require("requests", "requests", "字幕翻譯")
     last_error: Exception | None = None
@@ -738,7 +1068,7 @@ def _translate_request(text: str, source: str) -> str:
         try:
             response = requests.get(
                 "https://translate.googleapis.com/translate_a/single",
-                params={"client": "gtx", "sl": source or "auto", "tl": "zh-TW", "dt": "t", "q": text},
+                params={"client": "gtx", "sl": source or "auto", "tl": target or "zh-TW", "dt": "t", "q": text},
                 headers={"User-Agent": "Mozilla/5.0"},
                 timeout=30,
             )
@@ -759,21 +1089,21 @@ def _translate_request(text: str, source: str) -> str:
     raise RuntimeError(f"翻譯失敗：{last_error}")
 
 
-def _translate_chunk(lines: list[str], source: str) -> list[str]:
+def _translate_chunk(lines: list[str], source: str, target: str) -> list[str]:
     """lines 皆為非空白句子。對不齊時改成較小批次，避免字幕整段錯位。"""
     if not lines:
         return []
     if len(lines) == 1:
-        return [_translate_request(lines[0], source)]
+        return [_translate_request(lines[0], source, target)]
     if sum(len(line) + 8 for line in lines) > 4200:
         mid = max(1, len(lines) // 2)
-        return _translate_chunk(lines[:mid], source) + _translate_chunk(lines[mid:], source)
+        return _translate_chunk(lines[:mid], source, target) + _translate_chunk(lines[mid:], source, target)
 
     packed = "\n".join(f"[{index:04d}] {line}" for index, line in enumerate(lines, 1))
-    unpacked = _unpack_marked(_translate_request(packed, source), len(lines))
+    unpacked = _unpack_marked(_translate_request(packed, source, target), len(lines))
     if unpacked is None:
         mid = max(1, len(lines) // 2)
-        return _translate_chunk(lines[:mid], source) + _translate_chunk(lines[mid:], source)
+        return _translate_chunk(lines[:mid], source, target) + _translate_chunk(lines[mid:], source, target)
     return unpacked
 
 
@@ -782,6 +1112,7 @@ def translate_texts(
     source: str,
     on_progress,
     stop_event: threading.Event | None = None,
+    target: str = "zh-TW",
 ) -> list[str]:
     source = source or "auto"
     flattened = [_flatten(line) for line in lines]
@@ -799,7 +1130,7 @@ def translate_texts(
         _check_stop(stop_event)
         done = len(translated_pending) + len(batch)
         _emit(on_progress, f"翻譯中 {len(translated_pending) + 1}–{done} / {total}")
-        translated_pending.extend(_translate_chunk(batch, source))
+        translated_pending.extend(_translate_chunk(batch, source, target))
         batch = []
         batch_chars = 0
         time.sleep(0.35)
@@ -822,15 +1153,12 @@ def translate_texts(
 
 
 def _bilingual_code(source: str) -> str:
-    return {"ja": "ja", "en": "en", "ko": "ko", "zh-CN": "zh", "auto": "src"}.get(source, "src")
+    return {"ja": "ja", "en": "en", "ko": "ko", "zh-CN": "zh-CN", "auto": "src"}.get(source, _file_lang(source))
 
 
 def _plain_stem(path: Path) -> str:
-    stem = path.stem
-    for suffix in (".zh-TW", ".ja-zh", ".en-zh", ".ko-zh", ".zh-zh", ".src-zh"):
-        if stem.endswith(suffix):
-            return stem[: -len(suffix)]
-    return stem
+    stem = _GENERATED_SUFFIX.sub("", path.stem)
+    return stem or path.stem
 
 
 def translate_subtitle(
@@ -838,6 +1166,7 @@ def translate_subtitle(
     source: str,
     on_progress,
     stop_event: threading.Event | None = None,
+    target: str = "zh-TW",
 ) -> tuple[Path, Path]:
     path = Path(path)
     if not path.exists():
@@ -845,21 +1174,26 @@ def translate_subtitle(
 
     cues = parse_srt(path) if "-->" in read_text(path) else []
     stem = _plain_stem(path)
-    code = _bilingual_code(source)
+    source_code = _bilingual_code(source)
+    target_code = _file_lang(target or "zh-TW")
+    target_name = language_label(target or "zh-TW", TARGET_LANGS)
     folder = path.parent
+    pair = f"{source_code}+{target_code}"
 
     if cues:
-        _emit(on_progress, f"讀到 {len(cues)} 句字幕，準備翻成繁體中文。")
-        translated = translate_texts([cue.text for cue in cues], source, on_progress, stop_event)
+        _emit(on_progress, f"讀到 {len(cues)} 句字幕，準備翻成{target_name}。")
+        translated = translate_texts(
+            [cue.text for cue in cues], source, on_progress, stop_event, target=target or "zh-TW"
+        )
         for cue, text in zip(cues, translated):
             cue.translated = text
-        zh_path = folder / f"{stem}.zh-TW.srt"
-        bi_path = folder / f"{stem}.{code}-zh.srt"
+        zh_path = folder / f"{stem}.{target_code}.srt"
+        bi_path = folder / f"{stem}.{pair}.srt"
         _check_stop(stop_event)
         write_srt(zh_path, cues, "zh")
         write_srt(bi_path, cues, "bi")
-        _emit(on_progress, f"純中文：{zh_path.name}")
-        _emit(on_progress, f"對照字幕：{bi_path.name}（原文在上、中文在下）")
+        _emit(on_progress, f"譯文：{zh_path.name}")
+        _emit(on_progress, f"對照字幕：{bi_path.name}（原文在上、譯文在下）")
         return zh_path, bi_path
 
     raw_lines = [line.strip() for line in read_text(path).replace("\r\n", "\n").replace("\r", "\n").split("\n")]
@@ -867,16 +1201,16 @@ def translate_subtitle(
     if not lines:
         raise RuntimeError("這個檔案沒有可翻譯的文字。")
     _emit(on_progress, f"這不是字幕格式，改以純文字翻譯，共 {len(lines)} 行。")
-    translated = translate_texts(lines, source, on_progress, stop_event)
-    zh_path = folder / f"{stem}.zh-TW.txt"
-    bi_path = folder / f"{stem}.{code}-zh.txt"
+    translated = translate_texts(lines, source, on_progress, stop_event, target=target or "zh-TW")
+    zh_path = folder / f"{stem}.{target_code}.txt"
+    bi_path = folder / f"{stem}.{pair}.txt"
     zh_body = "\n".join(text.strip() for text in translated) + "\n"
     bi_body = "\n\n".join(
         f"{original}\n{text.strip()}" for original, text in zip(lines, translated)
     ) + "\n"
     zh_path.write_text(zh_body, encoding="utf-8-sig", newline="\r\n")
     bi_path.write_text(bi_body, encoding="utf-8-sig", newline="\r\n")
-    _emit(on_progress, f"純中文：{zh_path.name}")
+    _emit(on_progress, f"譯文：{zh_path.name}")
     _emit(on_progress, f"對照文字：{bi_path.name}")
     return zh_path, bi_path
 

@@ -10,12 +10,17 @@ from tkinter import filedialog, messagebox, ttk
 
 from media_tools import (
     DEFAULT_DOWNLOADS,
+    TARGET_LANGS,
     TRANSLATE_LANGS,
     WHISPER_LANGS,
     WHISPER_MODELS,
     JobStopped,
+    check_whisper_environment,
     download_media,
+    install_requirements,
     is_stopped,
+    match_code,
+    match_model,
     mux_output_stem,
     mux_subtitle,
     open_folder,
@@ -45,6 +50,27 @@ def enable_dpi() -> None:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def ai_subtitle_prompt(source_label: str, target_label: str) -> str:
+    source = source_label.strip() or "日文"
+    target = target_label.strip() or "繁體中文"
+    return (
+        f"我附上了一份 SRT 字幕，是語音辨識得到的{source}口語。請翻成自然的{target}。\n"
+        "\n"
+        "請把完整結果寫成一個可下載的 .srt 檔，檔名用翻譯結果.srt。\n"
+        "檔案裡只能有 SRT 本文。對話裡不要貼出全文，也不要加說明。\n"
+        "如果這個環境不能提供下載，再把完整 SRT 放進一個程式碼區塊，方便一次複製。\n"
+        "\n"
+        "必須遵守：\n"
+        "1. 序號與時間軸原樣保留，不要合併、刪除、拆開或改時間。\n"
+        f"2. 每一段兩行：第一行維持原文，第二行是{target}譯文。\n"
+        "3. 譯文用口語，像聽直播的人在說話，不要書面腔，也不要逐字硬翻。\n"
+        "4. 辨識錯的地方依上下文修正意思，不要補上原文沒有的內容。\n"
+        "5. 人名、歌名、平台名稱可保留原文；必要時在譯文裡用聽得懂的說法。\n"
+        "6. 語氣詞和拉長音保留語氣即可。\n"
+        "7. 每一段都要翻完，不可以摘要、省略，或只做前面一部分。\n"
+    )
 
 
 def code_of(label: str, pairs: list[tuple[str, str]]) -> str:
@@ -258,10 +284,10 @@ class App:
         ttk.Combobox(options, textvariable=self.whisper_lang, state="readonly", width=18, values=[item[1] for item in WHISPER_LANGS]).grid(
             row=1, column=0, sticky="w", pady=(4, 0)
         )
-        ttk.Combobox(options, textvariable=self.whisper_model, state="readonly", width=36, values=[item[1] for item in WHISPER_MODELS]).grid(
+        ttk.Combobox(options, textvariable=self.whisper_model, width=36, values=[item[1] for item in WHISPER_MODELS]).grid(
             row=1, column=1, sticky="w", padx=(16, 0), pady=(4, 0)
         )
-        self._hint(tab, "模型越大越準，也越慢。有 NVIDIA 顯卡時會自動使用。長直播可先用 small 或 medium。")
+        self._hint(tab, "可從清單選，或直接填模型名稱。之後出的新模型，填官方名稱即可，例如 distil-large-v3。")
 
         self._label(tab, "提示語（可空白）", (10, 4))
         self.whisper_prompt = tk.StringVar()
@@ -296,25 +322,38 @@ class App:
 
     def _build_translate(self, tab):
         self._label(tab, "字幕或文字檔", (16, 4))
-        self._hint(tab, "使用 Google 翻譯（免金鑰，需要網路），目標固定為繁體中文。請選 Whisper 產出的原文檔。")
+        self._hint(tab, "使用 Google 翻譯（免金鑰，需要網路）。譯文可選常見語言，或直接填語言代碼，例如 th、vi、pt-BR。")
         row = tk.Frame(tab)
         row.pack(fill="x", padx=16)
         self.tr_path = tk.StringVar()
         tk.Entry(row, textvariable=self.tr_path, font=("Consolas", 10)).pack(side="left", fill="x", expand=True, ipady=4)
         tk.Button(row, text="選擇檔案", font=(FONT, 9), command=self._choose_subtitle).pack(side="left", padx=(8, 0))
 
-        self._label(tab, "原文語言")
+        lang_row = tk.Frame(tab)
+        lang_row.pack(fill="x", padx=16)
+        tk.Label(lang_row, text="原文語言", font=(FONT, 10, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(lang_row, text="譯文語言", font=(FONT, 10, "bold")).grid(row=0, column=1, sticky="w", padx=(16, 0))
         self.tr_lang = tk.StringVar(value=TRANSLATE_LANGS[0][1])
+        self.tr_target = tk.StringVar(value=TARGET_LANGS[0][1])
         ttk.Combobox(
-            tab, textvariable=self.tr_lang, state="readonly", width=18, values=[item[1] for item in TRANSLATE_LANGS]
-        ).pack(anchor="w", padx=16)
+            lang_row, textvariable=self.tr_lang, state="readonly", width=18, values=[item[1] for item in TRANSLATE_LANGS]
+        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Combobox(
+            lang_row, textvariable=self.tr_target, width=18, values=[item[1] for item in TARGET_LANGS]
+        ).grid(row=1, column=1, sticky="w", padx=(16, 0), pady=(4, 0))
         self.tr_preview = tk.StringVar()
         self.tr_lang.trace_add("write", lambda *_: self._sync_translate_preview())
+        self.tr_target.trace_add("write", lambda *_: self._sync_translate_preview())
         self._sync_translate_preview()
         tk.Label(tab, textvariable=self.tr_preview, font=(FONT, 9), fg="#6B7280", anchor="w", justify="left").pack(
             anchor="w", padx=16, pady=(8, 0)
         )
-        self._hint(tab, "兩個檔案都會放在來源檔的同一資料夾。對照檔是原文在上、繁體中文在下。")
+        self._hint(tab, "兩個檔案都會放在來源檔的同一資料夾。對照檔是原文在上、譯文在下。")
+        self._label(tab, "交給其他 AI", (12, 4))
+        self._hint(tab, "內建翻譯品質有限。複製提示後，把第二步產出的原文 SRT 附上，一起貼給 Gemini 或其他 AI。對方會給可下載的 SRT；不能下載時，會改放進程式碼區塊。")
+        tk.Button(tab, text="複製提示", font=(FONT, 9), command=self._copy_translate_prompt).pack(
+            anchor="w", padx=16, pady=(6, 0)
+        )
 
         buttons = tk.Frame(tab)
         buttons.pack(anchor="w", padx=16, pady=(16, 0))
@@ -447,9 +486,20 @@ class App:
             self.whisper_pick.config(text="貼上網址", command=self._paste(self.whisper_source))
 
     def _sync_translate_preview(self):
-        code = code_of(self.tr_lang.get(), TRANSLATE_LANGS)
-        pair = {"ja": "ja", "en": "en", "ko": "ko", "zh-CN": "zh", "auto": "src"}.get(code, "src")
-        self.tr_preview.set(f"產出：純中文 .zh-TW.srt（或 .txt），以及原文＋中文 .{pair}-zh.srt（或 .txt）")
+        source = match_code(self.tr_lang.get(), TRANSLATE_LANGS) or "ja"
+        target = match_code(self.tr_target.get(), TARGET_LANGS, allow_custom=True)
+        source_name = {"ja": "ja", "en": "en", "ko": "ko", "zh-CN": "zh-CN", "auto": "src"}.get(source, source)
+        target_name = target or "語言代碼"
+        self.tr_preview.set(
+            f"產出：譯文 .{target_name}.srt（或 .txt），以及原文＋譯文 .{source_name}+{target_name}.srt（或 .txt）"
+        )
+
+    def _copy_translate_prompt(self):
+        text = ai_subtitle_prompt(self.tr_lang.get(), self.tr_target.get())
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
+        self.tr_status.set("已複製提示。請附上第二步的原文 SRT，一起貼給 AI。")
 
     def _open(self, path: Path):
         try:
@@ -498,6 +548,45 @@ class App:
 
         self._run("dl", worker, self.dl_start, self.dl_stop_btn, self.dl_stop, "下載中...", "開始下載")
 
+    def _ask_yes(self, title: str, message: str) -> bool:
+        done = threading.Event()
+        answer = {"ok": False}
+
+        def ask():
+            try:
+                answer["ok"] = bool(messagebox.askyesno(title, message))
+            except tk.TclError:
+                answer["ok"] = False
+            done.set()
+
+        try:
+            self.root.after(0, ask)
+        except tk.TclError:
+            return False
+        done.wait()
+        return answer["ok"]
+
+    def _ensure_whisper_ready(self, report) -> bool:
+        report("正在檢查語音辨識環境...")
+        ready = check_whisper_environment()
+        for line in ready.lines:
+            report(line)
+        if ready.ok:
+            return True
+        report("環境尚未就緒，先不要開始轉字幕。")
+        if ready.requirement and self._ask_yes("環境尚未就緒", ready.summary + "\n\n要現在安裝嗎？"):
+            report(f"開始安裝 {ready.requirement}")
+            install_requirements(ready.requirement, report, self.whisper_stop)
+            report("安裝完成，重新檢查環境...")
+            ready = check_whisper_environment()
+            for line in ready.lines:
+                report(line)
+            if ready.ok:
+                report("環境檢查通過，開始辨識。")
+                return True
+        self._finish_error(ready.summary)
+        return False
+
     def start_whisper(self):
         source = self.whisper_source.get().strip().strip('"')
         is_url = self.whisper_mode.get() == "url"
@@ -509,7 +598,10 @@ class App:
             return
         base = Path(self.whisper_path.get())
         language = code_of(self.whisper_lang.get(), WHISPER_LANGS)
-        model_size = code_of(self.whisper_model.get(), WHISPER_MODELS)
+        model_size = match_model(self.whisper_model.get())
+        if not model_size:
+            messagebox.showwarning("提示", "請選擇模型，或填入模型名稱，例如 large-v3、distil-large-v3。")
+            return
         prompt = self.whisper_prompt.get()
         reuse_mp3 = bool(self.reuse_mp3.get())
         skip_srt = bool(self.skip_srt.get())
@@ -517,8 +609,11 @@ class App:
 
         def worker():
             try:
+                if not self._ensure_whisper_ready(report):
+                    return
                 srt_path = transcribe_source(
-                    source, is_url, base, language, model_size, prompt, reuse_mp3, skip_srt, report, self.whisper_stop
+                    source, is_url, base, language, model_size, prompt, reuse_mp3, skip_srt, report, self.whisper_stop,
+                    skip_env_check=True,
                 )
                 self.whisper_last = srt_path.parent
                 report(f"完成：{srt_path.name}")
@@ -535,14 +630,18 @@ class App:
             return
         path = Path(raw)
         source = code_of(self.tr_lang.get(), TRANSLATE_LANGS)
+        target = match_code(self.tr_target.get(), TARGET_LANGS, allow_custom=True)
+        if not target:
+            messagebox.showwarning("提示", "請選擇譯文語言，或填入語言代碼，例如 zh-TW、en、th、pt-BR。")
+            return
         report = self._report(self.tr_status, self.tr_log)
 
         def worker():
             try:
-                zh_path, bi_path = translate_subtitle(path, source, report, self.translate_stop)
+                zh_path, bi_path = translate_subtitle(path, source, report, self.translate_stop, target=target)
                 self.translate_last = zh_path.parent
                 report("翻譯完成")
-                self._finish_ok("完成", f"純中文：\n{zh_path}\n\n對照檔：\n{bi_path}")
+                self._finish_ok("完成", f"譯文：\n{zh_path}\n\n對照檔：\n{bi_path}")
             except Exception as exc:
                 self._watch_stop(exc, report)
 
