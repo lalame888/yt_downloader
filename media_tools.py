@@ -260,7 +260,36 @@ def _find_fresh(folder: Path, ext: str, started_at: float) -> Path | None:
     return max(files, key=lambda path: path.stat().st_mtime)
 
 
-def _download_one(url: str, folder: Path, title: str, kind: str, on_progress, stop_event) -> Path:
+VIDEO_QUALITY_CHOICES = (
+    ("best", "最高"),
+    ("1080", "1080p"),
+    ("720", "720p"),
+    ("480", "480p"),
+)
+
+
+def match_video_quality(text: str) -> str:
+    raw = (text or "").strip()
+    for key, label in VIDEO_QUALITY_CHOICES:
+        if raw == key or raw == label:
+            return key
+    return "best"
+
+
+def _mp4_format(quality: str) -> str:
+    height = {"1080": 1080, "720": 720, "480": 480}.get(quality)
+    if not height:
+        return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+    cap = f"[height<={height}]"
+    return (
+        f"bestvideo[ext=mp4]{cap}+bestaudio[ext=m4a]/"
+        f"bestvideo{cap}+bestaudio/"
+        f"best[ext=mp4]{cap}/"
+        f"best{cap}/best"
+    )
+
+
+def _download_one(url: str, folder: Path, title: str, kind: str, on_progress, stop_event, quality: str = "best") -> Path:
     import yt_dlp
 
     started = time.time()
@@ -294,10 +323,12 @@ def _download_one(url: str, folder: Path, title: str, kind: str, on_progress, st
     }
     metadata = {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": False}
     if kind == "MP4":
-        opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+        quality = match_video_quality(quality)
+        opts["format"] = _mp4_format(quality)
         opts["merge_output_format"] = "mp4"
         opts["postprocessors"] = [metadata]
         ext = ".mp4"
+        label = dict(VIDEO_QUALITY_CHOICES)[quality]
     else:
         opts["format"] = "bestaudio/best"
         opts["postprocessors"] = [
@@ -306,7 +337,10 @@ def _download_one(url: str, folder: Path, title: str, kind: str, on_progress, st
         ]
         ext = ".mp3"
 
-    _emit(on_progress, f"開始下載 {kind}...")
+    if kind == "MP4":
+        _emit(on_progress, f"開始下載 MP4（{label}）...")
+    else:
+        _emit(on_progress, f"開始下載 {kind}...")
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
 
@@ -444,6 +478,7 @@ def download_media(
     reuse_mp3: bool = False,
     title: str | None = None,
     source_url: str | None = None,
+    video_quality: str = "best",
 ) -> DownloadResult:
     if not want_mp4 and not want_mp3:
         raise RuntimeError("請至少勾選 MP4 或 MP3。")
@@ -461,7 +496,9 @@ def download_media(
     result = DownloadResult(title=title, folder=folder)
 
     if want_mp4:
-        result.mp4 = _download_one(url, folder, title, "MP4", on_progress, stop_event)
+        result.mp4 = _download_one(
+            url, folder, title, "MP4", on_progress, stop_event, quality=match_video_quality(video_quality)
+        )
 
     if want_mp3:
         mp3_path = folder / f"{title}.mp3"
@@ -1424,19 +1461,84 @@ def _ass_filter(path: Path) -> str:
     return f"ass='{text}'"
 
 
-_BURN_ENCODERS = (
-    ["-c:v", "av1_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "28", "-b:v", "0"],
-    ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
-    ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"],
+BURN_SIZE_CHOICES = (
+    ("small", "較小"),
+    ("source", "接近原檔"),
+    ("clear", "較清晰"),
 )
 
+_BURN_SIZE = {
+    "small": {"ratio": 0.6, "av1": 40, "h264": 32, "x264": 30},
+    "source": {"ratio": 1.0, "av1": 32, "h264": 28, "x264": 26},
+    "clear": {"ratio": 1.5, "av1": 26, "h264": 22, "x264": 21},
+}
 
-def _burn_video(media: Path, srt_path: Path, dest: Path, on_progress, stop_event, duration: float | None, log_path: Path, progress_path: Path) -> None:
+
+def match_burn_size(text: str) -> str:
+    raw = (text or "").strip()
+    for key, label in BURN_SIZE_CHOICES:
+        if raw == key or raw == label:
+            return key
+    return "source"
+
+
+def _kbps(bits_per_sec: int) -> str:
+    return f"{max(bits_per_sec // 1000, 400)}k"
+
+
+def _probe_video_bitrate(path: Path) -> int | None:
+    proc = subprocess.run(
+        [ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=_NO_WINDOW,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    text = proc.stderr or ""
+    for line in text.splitlines():
+        if "Video:" not in line:
+            continue
+        match = re.search(r"(\d+(?:\.\d+)?)\s*kb/s", line)
+        if match:
+            return int(float(match.group(1)) * 1000)
+    match = re.search(r"bitrate:\s*(\d+(?:\.\d+)?)\s*kb/s", text)
+    if not match:
+        return None
+    total = int(float(match.group(1)) * 1000)
+    return max(total - 160_000, int(total * 0.8))
+
+
+def _burn_encoders(size: str, video_bps: int | None) -> tuple[list[list[str]], str]:
+    spec = _BURN_SIZE.get(size, _BURN_SIZE["source"])
+    label = dict(BURN_SIZE_CHOICES).get(size, "接近原檔")
+    limit = ["-b:v", "0"]
+    note = f"檔案大小：{label}。"
+    x264_cap: list[str] = []
+    if video_bps and video_bps > 0:
+        target = max(int(video_bps * spec["ratio"] * 0.95), 400_000)
+        limit = ["-b:v", _kbps(target), "-maxrate", _kbps(target), "-bufsize", _kbps(target * 2)]
+        x264_cap = ["-maxrate", _kbps(target), "-bufsize", _kbps(target * 2)]
+        note += f"畫面位元率約 {target / 1_000_000:.1f} Mbps，原片約 {video_bps / 1_000_000:.1f} Mbps。"
+    else:
+        note += "讀不到原片位元率，改以畫質參數控制。"
+    encoders = [
+        ["-c:v", "av1_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(spec["av1"]), *limit],
+        ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(spec["h264"]), *limit],
+        ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(spec["x264"]), *x264_cap],
+    ]
+    return encoders, note
+
+
+def _burn_video(media: Path, srt_path: Path, dest: Path, on_progress, stop_event, duration: float | None, log_path: Path, progress_path: Path, size: str = "source") -> None:
     ass_path = Path(os.environ.get("TEMP", ".")) / "yt_downloader_burn.ass"
     _write_ass(srt_path, ass_path)
     vf = _ass_filter(ass_path)
+    encoders, note = _burn_encoders(size, _probe_video_bitrate(media))
+    _emit(on_progress, note)
     last_error: Exception | None = None
-    for encoder in _BURN_ENCODERS:
+    for encoder in encoders:
         _emit(on_progress, f"使用 {encoder[1]} 把字幕燒進畫面。")
         cmd = _ffmpeg_base(progress_path) + [
             "-i", str(media),
@@ -1524,6 +1626,7 @@ def mux_subtitle(
     subtitle: Path,
     on_progress,
     stop_event: threading.Event | None = None,
+    size: str = "source",
 ) -> Path:
     media = Path(media)
     subtitle = Path(subtitle)
@@ -1565,7 +1668,10 @@ def mux_subtitle(
         else:
             _emit(on_progress, "正在把字幕燒進畫面。內建播放器不會顯示軟字幕，所以要重新編碼。")
             try:
-                _burn_video(media, srt_path, work, on_progress, stop_event, duration, log_path, progress_path)
+                _burn_video(
+                    media, srt_path, work, on_progress, stop_event, duration, log_path, progress_path,
+                    size=match_burn_size(size),
+                )
             except JobStopped:
                 raise
             except Exception as exc:

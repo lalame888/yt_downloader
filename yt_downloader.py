@@ -19,8 +19,12 @@ from media_tools import (
     download_media,
     install_requirements,
     is_stopped,
+    BURN_SIZE_CHOICES,
+    VIDEO_QUALITY_CHOICES,
+    match_burn_size,
     match_code,
     match_model,
+    match_video_quality,
     mux_output_stem,
     mux_subtitle,
     open_folder,
@@ -235,6 +239,14 @@ class App:
         ttk.Checkbutton(checks, text="MP4（影片）", variable=self.want_mp4).pack(side="left", padx=(0, 18))
         ttk.Checkbutton(checks, text="MP3（聲音）", variable=self.want_mp3).pack(side="left")
 
+        self._label(tab, "MP4 畫質")
+        self._hint(tab, "只影響 MP4。沒有這個畫質時，會改抓最接近的較低畫質。")
+        self.dl_quality = tk.StringVar(value=dict(VIDEO_QUALITY_CHOICES)["best"])
+        ttk.Combobox(
+            tab, textvariable=self.dl_quality, state="readonly", width=18,
+            values=[label for _, label in VIDEO_QUALITY_CHOICES],
+        ).pack(anchor="w", padx=16)
+
         self._label(tab, "輸出位置")
         self._hint(tab, "資料夾和檔名是「上傳日＋影片名稱-頻道名稱」。來源網址會寫進詳細資料的註解。")
         self.dl_path = tk.StringVar(value=str(DEFAULT_DOWNLOADS))
@@ -387,6 +399,14 @@ class App:
         tk.Entry(srt_row, textvariable=self.mux_srt, font=("Consolas", 10)).pack(side="left", fill="x", expand=True, ipady=4)
         tk.Button(srt_row, text="選擇字幕", font=(FONT, 9), command=self._choose_mux_srt).pack(side="left", padx=(8, 0))
 
+        self._label(tab, "檔案大小")
+        self._hint(tab, "燒進畫面會重新編碼。預設把位元率限制在原片附近。選較小會再壓低，畫質會差一點；選較清晰會用更高的位元率。")
+        self.mux_size = tk.StringVar(value=dict(BURN_SIZE_CHOICES)["source"])
+        ttk.Combobox(
+            tab, textvariable=self.mux_size, state="readonly", width=18,
+            values=[label for _, label in BURN_SIZE_CHOICES],
+        ).pack(anchor="w", padx=16)
+
         self.mux_preview = tk.StringVar(value="產出檔名：原檔名(中文字幕).mp4，放在來源旁邊。")
         tk.Label(tab, textvariable=self.mux_preview, font=(FONT, 9), fg="#6B7280", anchor="w", justify="left", wraplength=820).pack(
             anchor="w", padx=16, pady=(10, 0)
@@ -538,7 +558,10 @@ class App:
 
         def worker():
             try:
-                result = download_media(url, base, want_mp4, want_mp3, report, self.dl_stop)
+                result = download_media(
+                    url, base, want_mp4, want_mp3, report, self.dl_stop,
+                    video_quality=match_video_quality(self.dl_quality.get()),
+                )
                 self.dl_last = result.folder
                 names = [path.name for path in (result.mp4, result.mp3) if path]
                 report("完成：" + "、".join(names))
@@ -655,11 +678,12 @@ class App:
             return
         media = Path(media_raw)
         subtitle = Path(srt_raw)
+        size = match_burn_size(self.mux_size.get())
         report = self._report(self.mux_status, self.mux_log)
 
         def worker():
             try:
-                output = mux_subtitle(media, subtitle, report, self.mux_stop)
+                output = mux_subtitle(media, subtitle, report, self.mux_stop, size=size)
                 self.mux_last = output.parent
                 report(f"完成：{output.name}")
                 self._finish_ok("完成", "已儲存：\n" + str(output))
