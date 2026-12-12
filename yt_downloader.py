@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -48,6 +49,13 @@ from media_tools import (
     open_folder,
     transcribe_source,
     translate_subtitle,
+)
+from updater import (
+    UpdateInfo,
+    check_for_update,
+    is_frozen_app,
+    prepare_and_launch_frozen_update,
+    update_git_checkout,
 )
 
 FONT = "Microsoft JhengHei"
@@ -406,6 +414,245 @@ class AuthDialog:
             pass
 
 
+class UpdateDialog:
+    """版本更新視窗：顯示更新日誌、下載進度並執行自動更新或 git pull。"""
+
+    def __init__(self, parent: tk.Tk, info: UpdateInfo, is_busy_fn, on_restart_for_update):
+        self.parent = parent
+        self.info = info
+        self.is_busy_fn = is_busy_fn
+        self.on_restart_for_update = on_restart_for_update
+        self.stop_event = threading.Event()
+        self._working = False
+
+        self.win = tk.Toplevel(parent)
+        self.win.title(f"發現新版本 {info.tag_name}")
+        self.win.geometry("560x440")
+        self.win.minsize(500, 380)
+        self.win.transient(parent)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.status_var = tk.StringVar(value=self._initial_hint())
+        self._build_ui()
+
+    def _initial_hint(self) -> str:
+        if is_frozen_app():
+            return "自動更新會保留 downloads、已存登入憑證與 py_packages，完成後自動重新啟動。"
+        return "目前以 Python 原始碼執行，可使用 git pull 更新，或直接前往 GitHub 下載發行版。"
+
+    def _build_ui(self) -> None:
+        top = tk.Frame(self.win)
+        top.pack(fill="x", padx=16, pady=(14, 6))
+        size_text = f"（約 {self.info.asset_size / (1024 * 1024):.1f} MB）" if self.info.asset_size > 0 else ""
+        tk.Label(
+            top,
+            text=f"有新版本可以更新：v{self.info.current_version} → {self.info.tag_name}{size_text}",
+            font=(FONT, 11, "bold"),
+            fg="#111827",
+            anchor="w",
+        ).pack(anchor="w")
+
+        tk.Label(self.win, text="更新內容", font=(FONT, 9, "bold"), fg="#374151", anchor="w").pack(
+            anchor="w", padx=16, pady=(6, 4)
+        )
+        notes_frame = tk.Frame(self.win)
+        notes_frame.pack(fill="both", expand=True, padx=16)
+        scroll = tk.Scrollbar(notes_frame)
+        notes_box = tk.Text(
+            notes_frame,
+            height=10,
+            font=(FONT, 9),
+            wrap="word",
+            bg="#F8FAFC",
+            relief="flat",
+            yscrollcommand=scroll.set,
+        )
+        scroll.config(command=notes_box.yview)
+        scroll.pack(side="right", fill="y")
+        notes_box.pack(side="left", fill="both", expand=True)
+        notes_box.insert("1.0", self.info.notes or "（此版本未填寫更新說明，可點擊下方連結前往 GitHub 檢視。）")
+        notes_box.config(state="disabled")
+
+        self.progress = ttk.Progressbar(self.win, mode="determinate", maximum=100)
+        self.progress.pack(fill="x", padx=16, pady=(12, 4))
+
+        tk.Label(
+            self.win,
+            textvariable=self.status_var,
+            font=(FONT, 9),
+            fg="#374151",
+            anchor="w",
+            justify="left",
+            wraplength=520,
+        ).pack(fill="x", padx=16, pady=(0, 10))
+
+        btns = tk.Frame(self.win)
+        btns.pack(fill="x", padx=16, pady=(0, 14))
+        action_label = "下載並自動更新" if is_frozen_app() else "更新原始碼（git pull）"
+        self.action_btn = tk.Button(
+            btns,
+            text=action_label,
+            command=self._start_update,
+            bg=PRIMARY,
+            fg="white",
+            font=(FONT, 10, "bold"),
+            cursor="hand2",
+        )
+        self.action_btn.pack(side="left", ipadx=12, ipady=3)
+
+        link = tk.Label(
+            btns,
+            text="前往 GitHub Release 頁面 ↗",
+            font=(FONT, 9, "underline"),
+            fg="#1D4ED8",
+            cursor="hand2",
+        )
+        link.pack(side="left", padx=(14, 0))
+        link.bind("<Button-1>", lambda _e: webbrowser.open(self.info.release_url))
+        link.bind("<Enter>", lambda _e: link.config(fg="#1E40AF"))
+        link.bind("<Leave>", lambda _e: link.config(fg="#1D4ED8"))
+
+        self.cancel_btn = tk.Button(btns, text="關閉", font=(FONT, 9), width=9, command=self.close)
+        self.cancel_btn.pack(side="right")
+
+    def _set_status(self, text: str) -> None:
+        try:
+            self.win.after(0, lambda: self.status_var.set(text))
+        except tk.TclError:
+            pass
+
+    def _set_download_progress(self, downloaded: int, total: int, pct: float, speed_mb: float) -> None:
+        dl_mb = downloaded / (1024 * 1024)
+        if total > 0:
+            tot_mb = total / (1024 * 1024)
+            text = f"下載更新中：{pct:.1f}%（{dl_mb:.1f} / {tot_mb:.1f} MB，速度 {speed_mb:.1f} MB/s）"
+        else:
+            text = f"下載更新中：已下載 {dl_mb:.1f} MB（速度 {speed_mb:.1f} MB/s）"
+
+        def apply():
+            try:
+                if total > 0:
+                    self.progress.config(mode="determinate", value=min(100.0, pct))
+                self.status_var.set(text)
+            except tk.TclError:
+                pass
+
+        try:
+            self.win.after(0, apply)
+        except tk.TclError:
+            pass
+
+    def _start_update(self) -> None:
+        if self._working:
+            return
+        if self.is_busy_fn():
+            messagebox.showwarning(
+                "無法立即更新",
+                "目前仍有下載、轉字幕、翻譯或封裝作業正在進行中。\n請等任務完成或按「停止」後再執行更新。",
+                parent=self.win,
+            )
+            return
+
+        self._working = True
+        self.stop_event.clear()
+        self.action_btn.config(state="disabled")
+        self.cancel_btn.config(text="取消")
+
+        if is_frozen_app():
+            if not self.info.asset_url:
+                self._working = False
+                self.action_btn.config(state="normal")
+                self.cancel_btn.config(text="關閉")
+                if messagebox.askyesno(
+                    "手動下載",
+                    "此版本沒有附帶自動更新壓縮檔，要開啟 GitHub Release 頁面手動下載嗎？",
+                    parent=self.win,
+                ):
+                    webbrowser.open(self.info.release_url)
+                return
+
+            def frozen_worker():
+                try:
+                    prepare_and_launch_frozen_update(
+                        self.info,
+                        on_status=self._set_status,
+                        on_download_progress=self._set_download_progress,
+                        stop_event=self.stop_event,
+                    )
+                    self.win.after(0, self.on_restart_for_update)
+                except InterruptedError:
+                    self._finish_worker("已取消更新。")
+                except Exception as exc:
+                    self._finish_worker(f"更新失敗：{exc}", show_error=str(exc))
+
+            threading.Thread(target=frozen_worker, daemon=True).start()
+        else:
+            self.progress.config(mode="indeterminate")
+            self.progress.start(12)
+            self.status_var.set("正在執行 git pull 更新原始碼...")
+
+            def git_worker():
+                try:
+                    out = update_git_checkout()
+                    def done_ok():
+                        self._working = False
+                        try:
+                            self.progress.stop()
+                            self.progress.config(mode="determinate", value=100)
+                            self.status_var.set("更新完成！請關閉並重新啟動程式以套用新版本。")
+                            self.cancel_btn.config(text="關閉")
+                            messagebox.showinfo(
+                                "更新完成",
+                                f"原始碼已更新：\n{out}\n\n請重新啟動程式以套用新版本。",
+                                parent=self.win,
+                            )
+                        except tk.TclError:
+                            pass
+
+                    self.win.after(0, done_ok)
+                except Exception as exc:
+                    self._finish_worker(f"更新失敗：{exc}", show_error=str(exc))
+
+            threading.Thread(target=git_worker, daemon=True).start()
+
+    def _finish_worker(self, status_text: str, show_error: str | None = None) -> None:
+        def reset():
+            self._working = False
+            try:
+                self.progress.stop()
+                self.progress.config(mode="determinate", value=0)
+                self.status_var.set(status_text)
+                self.action_btn.config(state="normal")
+                self.cancel_btn.config(text="關閉")
+                if show_error:
+                    messagebox.showerror("更新失敗", show_error, parent=self.win)
+            except tk.TclError:
+                pass
+
+        try:
+            self.win.after(0, reset)
+        except tk.TclError:
+            pass
+
+    def focus(self) -> None:
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        if self._working:
+            self.stop_event.set()
+            self.status_var.set("正在取消更新，請稍候...")
+            return
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -424,7 +671,46 @@ class App:
         style.configure("TCheckbutton", font=(FONT, 10))
         style.configure("TRadiobutton", font=(FONT, 10))
 
+        self.update_info: UpdateInfo | None = None
+        self._update_dialog: UpdateDialog | None = None
+        self.update_bar = tk.Frame(
+            root, bg="#EFF6FF", highlightbackground="#BFDBFE", highlightthickness=1
+        )
+        self.update_msg = tk.StringVar()
+        tk.Label(
+            self.update_bar,
+            textvariable=self.update_msg,
+            font=(FONT, 9),
+            bg="#EFF6FF",
+            fg="#1E3A8A",
+            anchor="w",
+        ).pack(side="left", padx=(10, 6), pady=5)
+        self.update_link = tk.Label(
+            self.update_bar,
+            text="立即更新",
+            font=(FONT, 9, "bold", "underline"),
+            bg="#EFF6FF",
+            fg="#1D4ED8",
+            cursor="hand2",
+        )
+        self.update_link.pack(side="left", pady=5)
+        self.update_link.bind("<Button-1>", lambda _e: self._open_update_dialog())
+        self.update_link.bind("<Enter>", lambda _e: self.update_link.config(fg="#1E40AF"))
+        self.update_link.bind("<Leave>", lambda _e: self.update_link.config(fg="#1D4ED8"))
+        dismiss = tk.Label(
+            self.update_bar,
+            text="×",
+            font=(FONT, 11),
+            bg="#EFF6FF",
+            fg="#64748B",
+            cursor="hand2",
+            padx=8,
+        )
+        dismiss.pack(side="right", pady=2)
+        dismiss.bind("<Button-1>", lambda _e: self.update_bar.pack_forget())
+
         notebook = ttk.Notebook(root)
+        self.notebook = notebook
         notebook.pack(fill="both", expand=True, padx=12, pady=12)
         download_tab = ttk.Frame(notebook)
         whisper_tab = ttk.Frame(notebook)
@@ -451,11 +737,59 @@ class App:
         self._busy = {"dl": False, "whisper": False, "translate": False, "mux": False}
         self._auth_dialog: AuthDialog | None = None
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._start_update_check()
+
+    def _start_update_check(self):
+        def worker():
+            try:
+                info = check_for_update(APP_VERSION)
+            except Exception:
+                return
+            if info is not None:
+                try:
+                    self.root.after(0, lambda: self._show_update_bar(info))
+                except tk.TclError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_update_bar(self, info: UpdateInfo):
+        self.update_info = info
+        self.update_msg.set(f"發現新版本 {info.tag_name}（目前 v{info.current_version}）")
+        try:
+            self.update_bar.pack(fill="x", padx=12, pady=(10, 0), before=self.notebook)
+        except tk.TclError:
+            pass
+
+    def _open_update_dialog(self):
+        if self.update_info is None:
+            return
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.win.winfo_exists():
+                    self._update_dialog.focus()
+                    return
+            except tk.TclError:
+                pass
+            self._update_dialog = None
+        self._update_dialog = UpdateDialog(
+            self.root,
+            self.update_info,
+            is_busy_fn=lambda: any(self._busy.values()),
+            on_restart_for_update=self._on_close,
+        )
 
     def _on_close(self):
         if self._auth_dialog is not None:
             self._auth_dialog.close()
             self._auth_dialog = None
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.win.winfo_exists():
+                    self._update_dialog.win.destroy()
+            except tk.TclError:
+                pass
+            self._update_dialog = None
         self.root.destroy()
 
     def _label(self, parent, text, pady=(12, 4)):
