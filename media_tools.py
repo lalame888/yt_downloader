@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
+APP_VERSION = "1.0.2"
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DOWNLOADS = APP_DIR / "downloads"
 
@@ -249,17 +252,78 @@ def media_basename(title: str, upload_date: str, channel: str) -> str:
     return video
 
 
+SITE_YOUTUBE = "youtube"
+SITE_TWITCASTING = "twitcasting"
+SITE_OTHER = "other"
+
+_SITE_LABELS = {
+    SITE_YOUTUBE: "YouTube",
+    SITE_TWITCASTING: "TwitCasting",
+    SITE_OTHER: "網站",
+}
+_SITE_COOKIE_DOMAINS = {
+    SITE_YOUTUBE: ("youtube.com", "google.com", "youtu.be"),
+    SITE_TWITCASTING: ("twitcasting.tv",),
+}
+_TWITCASTING_LOGIN_COOKIE_NAMES = {"tc_ss", "tc_id", "tc_u"}
+
+
+def detect_source_site(url: str) -> str:
+    host = (urlparse((url or "").strip()).hostname or "").lower()
+    if host == "twitcasting.tv" or host.endswith(".twitcasting.tv"):
+        return SITE_TWITCASTING
+    if (
+        host in {"youtube.com", "youtu.be", "youtube-nocookie.com"}
+        or host.endswith(".youtube.com")
+        or host.endswith(".youtu.be")
+        or host.endswith(".youtube-nocookie.com")
+    ):
+        return SITE_YOUTUBE
+    return SITE_OTHER
+
+
+def site_label(site: str) -> str:
+    return _SITE_LABELS.get(site, "網站")
+
+
+def _validate_twitcasting_url(url: str) -> None:
+    parsed = urlparse((url or "").strip())
+    parts = [part for part in parsed.path.split("/") if part]
+    if not parts:
+        raise RuntimeError(
+            "請貼上 TwitCasting 的單場直播存檔網址（例如 https://twitcasting.tv/實況主/movie/編號）。"
+        )
+    if len(parts) >= 2 and parts[1].lower() in {"show", "archive"}:
+        raise RuntimeError(
+            "這是 TwitCasting 的直播清單頁。請先點進單場存檔（網址含 /movie/數字）再貼上網址。"
+        )
+    if len(parts) == 1:
+        raise RuntimeError(
+            "這是 TwitCasting 的直播首頁（對應正在開播中的直播）。"
+            "目前僅支援下載已結束的直播存檔，請貼上單場存檔網址（含 /movie/數字）。"
+        )
+    if len(parts) < 3 or parts[1].lower() not in {"movie", "twplayer"} or not parts[2].isdigit():
+        raise RuntimeError(
+            "不支援這個 TwitCasting 網址格式。請貼上單場直播存檔網址（例如 https://twitcasting.tv/實況主/movie/編號）。"
+        )
+
+
 @dataclass
 class VideoInfo:
     title: str
     url: str
+    site: str = SITE_OTHER
+    is_live: bool = False
+    is_multi_video: bool = False
+    entry_count: int = 1
 
 
 LOGIN_CHOICES = (
     ("none", "不使用"),
+    ("saved", "已存登入憑證"),
+    ("firefox", "Firefox"),
     ("chrome", "Chrome"),
     ("edge", "Edge"),
-    ("firefox", "Firefox"),
     ("file", "cookies 檔"),
 )
 
@@ -328,21 +392,29 @@ def _profile_directory(key: str) -> str:
     return "Default"
 
 
+def _cookie_matches_site(domain: str, site: str) -> bool:
+    targets = _SITE_COOKIE_DOMAINS.get(site)
+    if not targets:
+        return True
+    cleaned = (domain or "").strip().lower().lstrip(".")
+    return any(cleaned == target or cleaned.endswith("." + target) for target in targets)
+
+
+def _has_site_login(cookies: list[dict], site: str) -> bool:
+    from auth_sync import has_site_login
+
+    return has_site_login(cookies, site)
+
+
 def _has_youtube_login(cookies: list[dict]) -> bool:
-    for item in cookies:
-        domain = str(item.get("domain") or "")
-        if "youtube.com" not in domain and "google.com" not in domain:
-            continue
-        if item.get("name") in _LOGIN_COOKIE_NAMES and item.get("value"):
-            return True
-    return False
+    return _has_site_login(cookies, SITE_YOUTUBE)
 
 
-def _write_netscape(cookies: list[dict], path: Path) -> None:
+def _write_netscape(cookies: list[dict], path: Path, site: str = SITE_YOUTUBE) -> None:
     lines = ["# Netscape HTTP Cookie File", ""]
     for item in cookies:
         domain = str(item.get("domain") or "")
-        if "youtube.com" not in domain and "google.com" not in domain and "youtu.be" not in domain:
+        if not _cookie_matches_site(domain, site):
             continue
         name = str(item.get("name") or "")
         value = str(item.get("value") or "")
@@ -356,6 +428,32 @@ def _write_netscape(cookies: list[dict], path: Path) -> None:
         cookie_path = str(item.get("path") or "/")
         lines.append("\t".join((host, flag, cookie_path, secure, expires, name, value)))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _validate_cookie_file(path: Path, site: str) -> None:
+    if site != SITE_TWITCASTING:
+        return
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"無法讀取 cookies 檔：{exc}") from exc
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        if text.startswith("#HttpOnly_"):
+            text = text[len("#HttpOnly_"):]
+        elif text.startswith("#"):
+            continue
+        parts = text.split("\t")
+        if len(parts) < 7:
+            continue
+        if _cookie_matches_site(parts[0], SITE_TWITCASTING):
+            return
+    raise RuntimeError(
+        "這份 cookies 檔裡沒有 TwitCasting 的登入資料。"
+        "請先在瀏覽器登入 TwitCasting，再匯出包含 twitcasting.tv 的 cookies.txt。"
+    )
 
 
 def _browser_pids(process_name: str) -> set[int]:
@@ -548,7 +646,7 @@ def _login_unavailable(key: str) -> RuntimeError:
     return RuntimeError(f"{label} 把登入留在瀏覽器裡，下載程式拿不到這份登入。請改選 Firefox，它可以直接用目前的登入。")
 
 
-def _chromium_cookie_file(key: str) -> Path:
+def _chromium_cookie_file(key: str, site: str = SITE_YOUTUBE) -> Path:
     import sqlite3
     import tempfile
 
@@ -584,37 +682,102 @@ def _chromium_cookie_file(key: str) -> Path:
         }
         for cookie in jar
     ]
-    if not _has_youtube_login(rows):
+    if not _has_site_login(rows, site):
         raise _login_unavailable(key)
     handle, name = tempfile.mkstemp(prefix="yt_login_", suffix=".txt")
     os.close(handle)
     path = Path(name)
     try:
-        _write_netscape(rows, path)
+        _write_netscape(rows, path, site=site)
     except Exception:
         path.unlink(missing_ok=True)
         raise
     return path
 
 
-def _reraise_download(exc: Exception) -> None:
-    if "Could not copy Chrome cookie database" in str(exc):
-        raise RuntimeError("讀不到 Firefox 的登入狀態。請完全關閉 Firefox 後再試。") from exc
+def _reraise_download(exc: Exception, site: str = SITE_OTHER, login: str = "none") -> None:
+    if is_stopped(exc):
+        raise
+    msg = str(exc)
+    lowered = msg.lower()
+    if "Could not copy Chrome cookie database" in msg:
+        raise RuntimeError("讀不到瀏覽器的登入狀態。請完全關閉瀏覽器後再試。") from exc
+    if site == SITE_TWITCASTING:
+        if "protected by a password" in lowered:
+            raise RuntimeError(
+                "這場 TwitCasting 存檔設有合言葉／密碼保護，目前版本尚未支援密碼輸入。"
+            ) from exc
+        if "is not currently live" in lowered or "usernotlive" in lowered:
+            raise RuntimeError(
+                "這位實況主目前沒有在直播，或請貼上已結束的單場存檔網址（含 /movie/數字）。"
+            ) from exc
+        if (
+            "failed to get m3u8 playlist" in lowered
+            or "login" in lowered
+            or "sign in" in lowered
+            or "authentication" in lowered
+        ):
+            login_key = match_login(login)
+            if login_key == "saved":
+                from auth_sync import saved_cookie_path
+
+                if saved_cookie_path(site) is None:
+                    raise RuntimeError(
+                        "TwitCasting 直播存檔需要登入才能下載。"
+                        "請點「管理登入憑證」同步或匯入 TwitCasting 登入。"
+                    ) from exc
+                raise RuntimeError(
+                    "抓不到 TwitCasting 影片串流。已存的 TwitCasting 登入憑證可能已過期，或該帳號沒有觀看權限。"
+                    "請點「管理登入憑證」重新同步或匯入一次。"
+                ) from exc
+            if login_key == "none":
+                raise RuntimeError(
+                    "TwitCasting 直播存檔需要登入才能下載。"
+                    "請點「管理登入憑證」同步或匯入 TwitCasting 登入。"
+                ) from exc
+            raise RuntimeError(
+                "抓不到 TwitCasting 影片串流。目前的登入狀態可能已過期、尚未登入 TwitCasting，或該帳號沒有觀看此存檔的權限。"
+                "請點「管理登入憑證」更新登入憑證。"
+            ) from exc
+        if "http error 403" in lowered or "http error 401" in lowered:
+            raise RuntimeError(
+                "TwitCasting 拒絕存取（401/403）。請確認登入憑證有效且該帳號有觀看權限，或點「管理登入憑證」重新同步。"
+            ) from exc
     raise
 
 
-def _use_login(opts: dict, login: str, cookie_file: str | None) -> Path | None:
+def _use_login(opts: dict, login: str, cookie_file: str | None, url: str = "") -> Path | None:
     key = match_login(login)
     if key == "none":
         return None
+    site = detect_source_site(url) if url else SITE_YOUTUBE
+    if key == "saved":
+        import tempfile
+        from auth_sync import saved_cookie_path
+
+        path = saved_cookie_path(site)
+        if path is None:
+            return None
+        # 複製到暫存檔再交給 yt-dlp，避免 yt-dlp 結束時覆寫原始憑證檔
+        handle, temp_name = tempfile.mkstemp(prefix=f"saved_{site}_", suffix=".txt")
+        os.close(handle)
+        temp_path = Path(temp_name)
+        try:
+            shutil.copy2(path, temp_path)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+        opts["cookiefile"] = str(temp_path)
+        return temp_path
     if key == "file":
         path = Path((cookie_file or "").strip().strip('"'))
         if not path.is_file():
             raise RuntimeError("找不到 cookies 檔。請選擇從瀏覽器匯出的 cookies.txt。")
+        _validate_cookie_file(path, site)
         opts["cookiefile"] = str(path)
         return None
     if key in _LOGIN_BROWSERS:
-        path = _chromium_cookie_file(key)
+        path = _chromium_cookie_file(key, site=site)
         opts["cookiefile"] = str(path)
         return path
     opts["cookiesfrombrowser"] = (key,)
@@ -624,27 +787,62 @@ def _use_login(opts: dict, login: str, cookie_file: str | None) -> Path | None:
 def probe_video(url: str, login: str = "none", cookie_file: str | None = None) -> VideoInfo:
     import yt_dlp
 
+    site = detect_source_site(url)
+    if site == SITE_TWITCASTING:
+        _validate_twitcasting_url(url)
+
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
-    cookie_tmp = _use_login(opts, login, cookie_file)
+    cookie_tmp = _use_login(opts, login, cookie_file, url=url)
     try:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:
-            _reraise_download(exc)
-        if info.get("_type") == "playlist":
+            _reraise_download(exc, site=site, login=login)
+        if not isinstance(info, dict):
+            raise RuntimeError("無法取得影片資訊。")
+        is_multi_video = False
+        entry_count = 1
+        info_type = info.get("_type")
+        if info_type == "multi_video":
+            entries = [item for item in (info.get("entries") or []) if item]
+            if not entries:
+                raise RuntimeError("這場直播存檔沒有可下載的分段影片。")
+            entry_count = len(entries)
+            is_multi_video = entry_count > 1
+            if not info.get("title"):
+                info = entries[0]
+        elif info_type == "playlist":
             entries = [item for item in (info.get("entries") or []) if item]
             if not entries:
                 raise RuntimeError("這個清單裡沒有可下載的影片。")
             info = entries[0]
+        is_live = bool(info.get("is_live"))
+        if site == SITE_TWITCASTING and is_live:
+            raise RuntimeError(
+                "這場 TwitCasting 目前正在直播中。現階段僅支援下載已結束的直播存檔，請等直播結束並轉為存檔後再試。"
+            )
         upload_date = str(info.get("upload_date") or "")
         if not re.fullmatch(r"\d{8}", upload_date):
             timestamp = info.get("timestamp") or info.get("release_timestamp")
             upload_date = time.strftime("%Y%m%d", time.localtime(timestamp)) if timestamp else ""
-        channel = info.get("channel") or info.get("uploader") or info.get("creator") or ""
+        channel = (
+            info.get("channel")
+            or info.get("uploader")
+            or info.get("creator")
+            or info.get("uploader_id")
+            or ""
+        )
         title = media_basename(info.get("title") or "video", upload_date, str(channel))
         webpage = str(info.get("webpage_url") or url).strip()
-        return VideoInfo(title=title, url=webpage)
+        return VideoInfo(
+            title=title,
+            url=webpage,
+            site=site,
+            is_live=is_live,
+            is_multi_video=is_multi_video,
+            entry_count=entry_count,
+        )
     finally:
         if cookie_tmp is not None:
             cookie_tmp.unlink(missing_ok=True)
@@ -700,6 +898,38 @@ def _mp4_format(quality: str) -> str:
     )
 
 
+def _start_ffmpeg_hls_watcher(
+    watch_dir: Path,
+    started: float,
+    kind: str,
+    on_progress,
+) -> threading.Event:
+    done = threading.Event()
+
+    def watch():
+        last_bytes = -1
+        while not done.wait(1.5):
+            total = 0
+            try:
+                for path in watch_dir.iterdir():
+                    if not path.is_file():
+                        continue
+                    if not (path.name.endswith(".part") or path.name.endswith(".mp4")):
+                        continue
+                    stat = path.stat()
+                    if stat.st_mtime >= started - 2:
+                        total += stat.st_size
+            except OSError:
+                continue
+            if total > 0 and total != last_bytes:
+                last_bytes = total
+                mb = total / (1024 * 1024)
+                _emit(on_progress, f"{kind} 下載中（ffmpeg 串流，已寫入 {mb:.1f} MB）", False)
+
+    threading.Thread(target=watch, daemon=True).start()
+    return done
+
+
 def _download_one(
     url: str,
     folder: Path,
@@ -713,6 +943,7 @@ def _download_one(
 ) -> Path:
     import yt_dlp
 
+    site = detect_source_site(url)
     started = time.time()
     last_ui = {"t": 0.0}
 
@@ -742,7 +973,10 @@ def _download_one(
         "no_warnings": True,
         "progress_hooks": [hook],
     }
-    cookie_tmp = _use_login(opts, login, cookie_file)
+    if site == SITE_TWITCASTING:
+        # TwitCasting fMP4 HLS 串流中途常有新的 #EXT-X-MAP，需交給 ffmpeg 處理
+        opts["hls_prefer_native"] = False
+    cookie_tmp = _use_login(opts, login, cookie_file, url=url)
     metadata = {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": False}
     if kind == "MP4":
         quality = match_video_quality(quality)
@@ -763,12 +997,16 @@ def _download_one(
         _emit(on_progress, f"開始下載 MP4（{label}）...")
     else:
         _emit(on_progress, f"開始下載 {kind}...")
+    watcher_done = None
+    if site == SITE_TWITCASTING:
+        _emit(on_progress, "TwitCasting 串流使用 ffmpeg 下載，長影片需要幾分鐘，請稍候...")
+        watcher_done = _start_ffmpeg_hls_watcher(folder, started, kind, on_progress)
     try:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
         except Exception as exc:
-            _reraise_download(exc)
+            _reraise_download(exc, site=site, login=login)
 
         found = folder / f"{title}{ext}"
         if not found.exists():
@@ -778,8 +1016,187 @@ def _download_one(
         _emit(on_progress, f"{kind} 完成：{found.name}")
         return found
     finally:
+        if watcher_done is not None:
+            watcher_done.set()
         if cookie_tmp is not None:
             cookie_tmp.unlink(missing_ok=True)
+
+
+def _concat_media_files(
+    parts: list[Path],
+    dest: Path,
+    kind: str,
+    page_url: str,
+    on_progress,
+    stop_event,
+) -> Path:
+    _check_stop(stop_event)
+    list_path = dest.parent / f".concat_{os.getpid()}_{int(time.time())}.txt"
+    log_path = dest.with_suffix(".concat.ffmpeg.log")
+    lines = []
+    for part in parts:
+        escaped = part.resolve().as_posix().replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    meta_args = ["-metadata", f"comment={page_url}"] if page_url else []
+    try:
+        if kind == "MP4":
+            _emit(on_progress, f"正在合併 {len(parts)} 個分段成完整 MP4...")
+            copy_cmd = [
+                ffmpeg_exe(), "-y",
+                "-f", "concat", "-safe", "0",
+                "-i", str(list_path),
+                "-c", "copy",
+                "-movflags", "+faststart",
+                *meta_args,
+                str(dest),
+            ]
+            try:
+                _run_ffmpeg(copy_cmd, stop_event, log_path)
+            except JobStopped:
+                dest.unlink(missing_ok=True)
+                raise
+            except Exception:
+                _emit(on_progress, "分段串流規格不同，改用重新編碼合併 MP4...")
+                reencode_cmd = [
+                    ffmpeg_exe(), "-y",
+                    "-f", "concat", "-safe", "0",
+                    "-i", str(list_path),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    *meta_args,
+                    str(dest),
+                ]
+                try:
+                    _run_ffmpeg(reencode_cmd, stop_event, log_path)
+                except JobStopped:
+                    dest.unlink(missing_ok=True)
+                    raise
+        else:
+            _emit(on_progress, f"正在合併 {len(parts)} 個分段並轉出完整 MP3...")
+            base = [
+                ffmpeg_exe(), "-y",
+                "-f", "concat", "-safe", "0",
+                "-i", str(list_path),
+                "-vn",
+                "-id3v2_version", "3",
+                *meta_args,
+            ]
+            try:
+                try:
+                    _run_ffmpeg(base + ["-acodec", "libmp3lame", "-q:a", "2", str(dest)], stop_event, log_path)
+                except JobStopped:
+                    raise
+                except Exception:
+                    _emit(on_progress, "改用一般 MP3 編碼再試一次...")
+                    _run_ffmpeg(base + ["-acodec", "mp3", "-q:a", "2", str(dest)], stop_event, log_path)
+            except JobStopped:
+                dest.unlink(missing_ok=True)
+                raise
+        if not dest.exists() or dest.stat().st_size == 0:
+            raise RuntimeError(f"分段合併失敗，沒有產生 {kind} 檔案。")
+        _emit(on_progress, f"{kind} 完成：{dest.name}")
+        return dest
+    finally:
+        list_path.unlink(missing_ok=True)
+
+
+def _download_multi(
+    url: str,
+    folder: Path,
+    title: str,
+    kind: str,
+    on_progress,
+    stop_event,
+    quality: str = "best",
+    login: str = "none",
+    cookie_file: str | None = None,
+    page_url: str = "",
+    expected_count: int = 0,
+) -> Path:
+    import yt_dlp
+
+    site = detect_source_site(url)
+    started = time.time()
+    last_ui = {"t": 0.0}
+    parts_dir = folder / f".parts_{int(started)}_{os.getpid()}"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    def hook(data):
+        _check_stop(stop_event)
+        info_dict = data.get("info_dict") or {}
+        idx = info_dict.get("playlist_index") or info_dict.get("autonumber")
+        total = info_dict.get("n_entries") or expected_count
+        part_tag = f"（第 {idx}/{total} 段）" if idx and total else (f"（第 {idx} 段）" if idx else "")
+        status = data.get("status")
+        if status == "downloading":
+            now = time.monotonic()
+            if now - last_ui["t"] < 0.3:
+                return
+            last_ui["t"] = now
+            percent = (data.get("_percent_str") or "").strip()
+            speed = (data.get("_speed_str") or "").strip()
+            _emit(on_progress, f"{kind} 分段下載中{part_tag} {percent}  速度 {speed}".strip(), False)
+        elif status == "finished":
+            _emit(on_progress, f"{kind} 分段下載完成{part_tag}")
+
+    opts = {
+        "outtmpl": str(parts_dir / "part_%(autonumber)03d.%(ext)s"),
+        "ffmpeg_location": ffmpeg_exe(),
+        "noplaylist": False,
+        "windowsfilenames": True,
+        "overwrites": True,
+        "retries": 10,
+        "fragment_retries": 10,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [hook],
+    }
+    if site == SITE_TWITCASTING:
+        opts["hls_prefer_native"] = False
+    cookie_tmp = _use_login(opts, login, cookie_file, url=url)
+    if kind == "MP4":
+        quality = match_video_quality(quality)
+        opts["format"] = _mp4_format(quality)
+        opts["merge_output_format"] = "mp4"
+        ext = ".mp4"
+        label = dict(VIDEO_QUALITY_CHOICES)[quality]
+        _emit(on_progress, f"開始逐段下載 MP4（{label}）...")
+    else:
+        opts["format"] = "bestaudio/best"
+        ext = ".mp3"
+        _emit(on_progress, "開始逐段下載聲音串流...")
+
+    watcher_done = None
+    if site == SITE_TWITCASTING:
+        _emit(on_progress, "TwitCasting 串流使用 ffmpeg 下載，長影片需要幾分鐘，請稍候...")
+        watcher_done = _start_ffmpeg_hls_watcher(parts_dir, started, kind, on_progress)
+    try:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except Exception as exc:
+            _reraise_download(exc, site=site, login=login)
+
+        parts = sorted(
+            path
+            for path in parts_dir.glob("part_*.*")
+            if path.is_file()
+            and not path.name.endswith((".part", ".ytdl", ".temp"))
+            and path.stat().st_size > 0
+        )
+        if not parts:
+            raise RuntimeError(f"分段下載結束，但找不到任何 {kind} 分段檔案。")
+
+        dest = folder / f"{title}{ext}"
+        return _concat_media_files(parts, dest, kind, page_url, on_progress, stop_event)
+    finally:
+        if watcher_done is not None:
+            watcher_done.set()
+        if cookie_tmp is not None:
+            cookie_tmp.unlink(missing_ok=True)
+        shutil.rmtree(parts_dir, ignore_errors=True)
 
 
 def _run_ffmpeg(cmd: list[str], stop_event, log_path: Path) -> None:
@@ -910,34 +1327,58 @@ def download_media(
     video_quality: str = "best",
     login: str = "none",
     cookie_file: str | None = None,
+    is_multi_video: bool = False,
+    entry_count: int = 1,
 ) -> DownloadResult:
     if not want_mp4 and not want_mp3:
         raise RuntimeError("請至少勾選 MP4 或 MP3。")
 
     _check_stop(stop_event)
     page_url = (source_url or url).strip()
+    site = detect_source_site(url)
+    target_site_label = site_label(site)
     login = match_login(login)
-    if login == "file":
-        _emit(on_progress, "使用 cookies 檔的 YouTube 登入狀態。")
+    if login == "saved":
+        from auth_sync import get_auth_record
+
+        rec = get_auth_record(site)
+        if rec.exists:
+            suffix = f"（上次更新：{rec.updated_at}）" if rec.updated_at else ""
+            _emit(on_progress, f"使用已存的 {target_site_label} 登入憑證{suffix}。")
+        else:
+            _emit(on_progress, f"尚未儲存 {target_site_label} 登入憑證，將以未登入狀態下載。")
+    elif login == "file":
+        _emit(on_progress, f"使用 cookies 檔的 {target_site_label} 登入狀態。")
     elif login in _LOGIN_BROWSERS:
         _emit(on_progress, f"讀取目前 {login_label(login)} 的登入狀態。")
     elif login != "none":
-        _emit(on_progress, f"使用 {login_label(login)} 的 YouTube 登入狀態。")
+        _emit(on_progress, f"使用 {login_label(login)} 的 {target_site_label} 登入狀態。")
     if not title:
         _emit(on_progress, "正在讀取影片標題...")
         probed = probe_video(url, login, cookie_file)
         title = probed.title
         page_url = probed.url
+        is_multi_video = probed.is_multi_video
+        entry_count = probed.entry_count
     title = safe_title(title, limit=140)
     folder = _output_folder(base_dir, title)
     _emit(on_progress, f"輸出資料夾：{folder}")
+    if is_multi_video:
+        _emit(on_progress, f"偵測到多段直播存檔（共 {entry_count} 段），將逐段下載並自動合併。")
     result = DownloadResult(title=title, folder=folder)
 
     if want_mp4:
-        result.mp4 = _download_one(
-            url, folder, title, "MP4", on_progress, stop_event,
-            quality=match_video_quality(video_quality), login=login, cookie_file=cookie_file,
-        )
+        if is_multi_video:
+            result.mp4 = _download_multi(
+                url, folder, title, "MP4", on_progress, stop_event,
+                quality=match_video_quality(video_quality), login=login, cookie_file=cookie_file,
+                page_url=page_url, expected_count=entry_count,
+            )
+        else:
+            result.mp4 = _download_one(
+                url, folder, title, "MP4", on_progress, stop_event,
+                quality=match_video_quality(video_quality), login=login, cookie_file=cookie_file,
+            )
 
     if want_mp3:
         mp3_path = folder / f"{title}.mp3"
@@ -952,13 +1393,27 @@ def download_media(
                 raise
             except Exception as exc:
                 _emit(on_progress, f"從影片轉 MP3 失敗，改為另外下載聲音（{exc}）")
+                if is_multi_video:
+                    result.mp3 = _download_multi(
+                        url, folder, title, "MP3", on_progress, stop_event,
+                        login=login, cookie_file=cookie_file,
+                        page_url=page_url, expected_count=entry_count,
+                    )
+                else:
+                    result.mp3 = _download_one(
+                        url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
+                    )
+        else:
+            if is_multi_video:
+                result.mp3 = _download_multi(
+                    url, folder, title, "MP3", on_progress, stop_event,
+                    login=login, cookie_file=cookie_file,
+                    page_url=page_url, expected_count=entry_count,
+                )
+            else:
                 result.mp3 = _download_one(
                     url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
                 )
-        else:
-            result.mp3 = _download_one(
-                url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
-            )
         if result.mp3 and page_url:
             try:
                 write_mp3_comment(result.mp3, page_url)
@@ -2490,6 +2945,8 @@ def transcribe_source(
             reuse_mp3=reuse_mp3,
             title=title,
             source_url=probed.url,
+            is_multi_video=probed.is_multi_video,
+            entry_count=probed.entry_count,
         )
         if result.mp3 is None:
             raise RuntimeError("沒有取得 MP3，無法辨識。")

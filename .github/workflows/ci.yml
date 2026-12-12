@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - "feature/**"
+      - "release/**"
+  pull_request:
+    branches:
+      - master
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Compile-check Python files
+        shell: pwsh
+        run: |
+          python -m py_compile media_tools.py yt_downloader.py build_release.py .github/scripts/release_notes.py
+
+      - name: Verify version metadata and CHANGELOG
+        shell: pwsh
+        run: |
+          $branch = "${{ github.ref_name }}"
+          if ($branch -match '^release/v(.+)$') {
+            $expected = $Matches[1]
+            Write-Host "檢測到發版分支 $branch，驗證版本號 v$expected"
+            python .github/scripts/release_notes.py --check --version $expected --output build/release_notes_preview.md
+          } else {
+            python .github/scripts/release_notes.py --check --output build/release_notes_preview.md
+          }
+
+      - name: Verify PyInstaller version info generation
+        shell: pwsh
+        run: |
+          python -c "import media_tools, build_release; p = build_release._write_version_file(media_tools.APP_VERSION); print('Generated:', p); assert p.is_file()"

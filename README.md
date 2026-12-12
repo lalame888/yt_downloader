@@ -1,5 +1,7 @@
 # yt_downloader
 
+版本：`v1.0.2`
+
 Windows 桌面程式。下載 YouTube 影片、用 Whisper 做字幕、翻譯字幕，再把字幕燒進影片。
 
 請只下載和處理你有權使用的內容。
@@ -65,3 +67,14 @@ python build_release.py
 ```
 
 完成後的程式在 `release/yt_downloader/yt_downloader.exe`。顯示卡程式庫不會包進執行檔；若要使用 GPU，開始轉字幕時若缺少程式庫，同意安裝後會放到同資料夾的 `py_packages`。
+
+## 自動打包與發版（CI/CD）
+
+專案已設定 GitHub Actions：
+
+- **CI（`.github/workflows/ci.yml`）**：推送到 `master`、`feature/**`、`release/**` 或建立 Pull Request 時，會自動進行 Python 語法檢查、驗證 `media_tools.APP_VERSION` 與 `CHANGELOG.md` 版本一致，並測試版本資訊檔產生。
+- **Release（`.github/workflows/release.yml`）**：推送 `release/v版本號` 分支（例如 `release/v1.0.2`）時，會自動：
+  1. 驗證分支版本號與 `media_tools.APP_VERSION`、`CHANGELOG.md` 一致。
+  2. 透過 `build_release.py` 打包 Windows 執行檔並壓縮成 `yt_downloader-v版本號.zip`。
+  3. 擷取 `CHANGELOG.md` 中對應版本號的更新內容作為說明文，自動建立（或更新）Git tag 與 GitHub Release。
+

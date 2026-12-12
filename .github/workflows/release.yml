@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - "release/v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要發版的版本號（例如 1.0.2 或 v1.0.2；留空則使用目前分支或 APP_VERSION）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Resolve version and generate release notes
+        id: meta
+        shell: pwsh
+        run: |
+          $raw = "${{ inputs.version }}"
+          if (-not $raw) {
+            $refName = "${{ github.ref_name }}"
+            if ($refName -match '^release/v(.+)$') {
+              $raw = $Matches[1]
+            } else {
+              $raw = (python -c "import media_tools; print(media_tools.APP_VERSION)").Trim()
+            }
+          }
+          $version = $raw.TrimStart('v', 'V')
+          $tag = "v$version"
+          $zipName = "yt_downloader-$tag.zip"
+
+          python .github/scripts/release_notes.py --check --version $version --output build/release_notes.md
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "將打包並發布：$tag（$zipName）"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          python build_release.py
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $zipPath = "release/${{ steps.meta.outputs.zip_name }}"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "release/yt_downloader" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "release/${{ steps.meta.outputs.zip_name }}"
+          $notesPath = "build/release_notes.md"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f $tag HEAD
+          git push origin "refs/tags/$tag" --force
+
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEAP
+
+          if ($exists) {
+            Write-Host "Release $tag 已存在，更新說明文與打包檔..."
+            gh release edit $tag --title $tag --notes-file $notesPath
+            gh release upload $tag $zipPath --clobber
+          } else {
+            Write-Host "建立新 Release $tag..."
+            gh release create $tag $zipPath --title $tag --notes-file $notesPath
+          }

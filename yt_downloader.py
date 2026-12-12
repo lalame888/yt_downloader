@@ -8,7 +8,24 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from auth_sync import (
+    SITE_TWITCASTING,
+    SITE_YOUTUBE,
+    SYNC_HOST,
+    SYNC_PORT,
+    AuthRecord,
+    CookieSyncServer,
+    browser_extension_dir,
+    browser_extension_version,
+    clear_site_cookies,
+    format_auth_summary,
+    import_from_cookie_file,
+    import_from_curl_text,
+    import_latest_from_downloads,
+    list_auth_records,
+)
 from media_tools import (
+    APP_VERSION,
     DEFAULT_DOWNLOADS,
     TARGET_LANGS,
     TRANSLATE_LANGS,
@@ -21,11 +38,8 @@ from media_tools import (
     install_requirements,
     is_stopped,
     BURN_SIZE_CHOICES,
-    LOGIN_CHOICES,
     VIDEO_QUALITY_CHOICES,
     match_burn_size,
-    match_login,
-    open_login_browser,
     match_code,
     match_model,
     match_video_quality,
@@ -88,10 +102,314 @@ def code_of(label: str, pairs: list[tuple[str, str]]) -> str:
     return pairs[0][0]
 
 
+AUTH_SITE_CHOICES = [
+    ("auto", "自動判斷"),
+    (SITE_TWITCASTING, "TwitCasting"),
+    (SITE_YOUTUBE, "YouTube"),
+]
+
+
+class AuthDialog:
+    """下載分頁附屬的登入憑證管理視窗（瀏覽器擴充一鍵同步 + cURL / cookies.txt 匯入）。"""
+
+    def __init__(self, parent: tk.Tk, on_changed):
+        self.parent = parent
+        self.on_changed = on_changed
+        self.win = tk.Toplevel(parent)
+        self.win.title("管理登入憑證")
+        self.win.geometry("710x670")
+        self.win.minsize(650, 620)
+        self.win.transient(parent)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.server = CookieSyncServer(on_synced=self._handle_synced_from_thread)
+        self._row_widgets: dict[str, dict[str, object]] = {}
+        self.sync_status = tk.StringVar(value="正在啟動本機同步接收器…")
+        self.feedback = tk.StringVar(value="選擇下方任一方式更新憑證；完成後本工具會自動記住登入狀態。")
+        self.site_choice = tk.StringVar(value=AUTH_SITE_CHOICES[0][1])
+
+        self._build_ui()
+        self.refresh_records()
+        self._start_sync_server()
+
+    def _build_ui(self) -> None:
+        # 區塊 1：已存登入憑證狀態（顯示網站與上次更新時間）
+        status_box = ttk.LabelFrame(self.win, text="  已儲存的登入憑證  ", padding=(12, 8))
+        status_box.pack(fill="x", padx=14, pady=(12, 8))
+
+        header = tk.Frame(status_box)
+        header.pack(fill="x", pady=(0, 4))
+        tk.Label(header, text="網站", font=(FONT, 9, "bold"), width=12, anchor="w").pack(side="left")
+        tk.Label(header, text="狀態", font=(FONT, 9, "bold"), width=14, anchor="w").pack(side="left")
+        tk.Label(header, text="上次更新時間", font=(FONT, 9, "bold"), width=20, anchor="w").pack(side="left")
+        tk.Label(header, text="來源", font=(FONT, 9, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+
+        self.rows_frame = tk.Frame(status_box)
+        self.rows_frame.pack(fill="x")
+
+        # 區塊 2：方法 A — Chrome / Edge 專屬擴充一鍵同步
+        ext_ver = browser_extension_version()
+        ext_box = ttk.LabelFrame(
+            self.win,
+            text=f"  方法 A：瀏覽器擴充一鍵同步（內建擴充版本：v{ext_ver}）  ",
+            padding=(12, 10),
+        )
+        ext_box.pack(fill="x", padx=14, pady=8)
+
+        self.sync_status_lbl = tk.Label(
+            ext_box, textvariable=self.sync_status, font=(FONT, 9, "bold"), fg="#166534", anchor="w", justify="left"
+        )
+        self.sync_status_lbl.pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            ext_box,
+            text=(
+                f"內建擴充元件版本：v{ext_ver}（請確認瀏覽器擴充管理頁顯示相同版號）\n"
+                "首次安裝：開啟 chrome://extensions 或 edge://extensions → 打開「開發人員模式」→ "
+                "點「載入未封裝項目」選擇 browser_extension 資料夾。\n"
+                "如何更新版本號：工具更新後，打開擴充管理頁找到「影片下載工具 — 登入同步」，"
+                f"點卡片右下角的「重新載入（↻）」按鈕，確認版號更新為 v{ext_ver}"
+                "（若因權限變更被停用，重新開啟開關；或先「移除」再重新載入資料夾即可）。"
+            ),
+            font=(FONT, 9),
+            fg="#4B5563",
+            anchor="w",
+            justify="left",
+            wraplength=650,
+        ).pack(fill="x", pady=(0, 8))
+
+        ext_btns = tk.Frame(ext_box)
+        ext_btns.pack(fill="x")
+        tk.Button(
+            ext_btns, text="開啟擴充資料夾", font=(FONT, 9), command=self._open_extension_folder
+        ).pack(side="left")
+        tk.Button(
+            ext_btns, text="複製 chrome://extensions", font=(FONT, 9),
+            command=lambda: self._copy_text("chrome://extensions", "已複製 chrome://extensions，請貼到 Chrome 網址列開啟。"),
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            ext_btns, text="複製 edge://extensions", font=(FONT, 9),
+            command=lambda: self._copy_text("edge://extensions", "已複製 edge://extensions，請貼到 Edge 網址列開啟。"),
+        ).pack(side="left", padx=(8, 0))
+        self.retry_sync_btn = tk.Button(
+            ext_btns, text="重試啟動接收", font=(FONT, 9), command=self._start_sync_server
+        )
+
+        # 區塊 3：方法 B — 免裝擴充快速匯入
+        imp_box = ttk.LabelFrame(self.win, text="  方法 B：免裝擴充快速匯入（cURL / cookies.txt）  ", padding=(12, 10))
+        imp_box.pack(fill="x", padx=14, pady=8)
+
+        site_row = tk.Frame(imp_box)
+        site_row.pack(fill="x", pady=(0, 8))
+        tk.Label(site_row, text="目標網站：", font=(FONT, 9, "bold")).pack(side="left")
+        ttk.Combobox(
+            site_row,
+            textvariable=self.site_choice,
+            state="readonly",
+            width=16,
+            values=[label for _, label in AUTH_SITE_CHOICES],
+        ).pack(side="left", padx=(4, 0))
+
+        imp_btns = tk.Frame(imp_box)
+        imp_btns.pack(fill="x", pady=(0, 6))
+        tk.Button(
+            imp_btns, text="從剪貼簿匯入 cURL", font=(FONT, 9, "bold"),
+            bg=PRIMARY, fg="white", cursor="hand2", command=self._import_curl_clipboard,
+        ).pack(side="left", ipadx=8, ipady=2)
+        tk.Button(
+            imp_btns, text="抓「下載」資料夾最新 cookies.txt", font=(FONT, 9),
+            command=self._import_latest_downloads,
+        ).pack(side="left", padx=(8, 0), ipady=2)
+        tk.Button(
+            imp_btns, text="選擇 cookies.txt 匯入", font=(FONT, 9),
+            command=self._import_pick_file,
+        ).pack(side="left", padx=(8, 0), ipady=2)
+
+        tk.Label(
+            imp_box,
+            text=(
+                "cURL 方式：在已登入的瀏覽器分頁按 F12 → Network → 重新整理或點一下頁面 → "
+                "對任一請求按右鍵 →「複製」→「複製為 cURL」，再回來按「從剪貼簿匯入 cURL」。"
+            ),
+            font=(FONT, 9),
+            fg="#4B5563",
+            anchor="w",
+            justify="left",
+            wraplength=630,
+        ).pack(fill="x")
+
+        # 底部回饋與關閉列
+        bottom = tk.Frame(self.win)
+        bottom.pack(fill="x", padx=14, pady=(8, 12))
+        self.feedback_lbl = tk.Label(
+            bottom, textvariable=self.feedback, font=(FONT, 9), fg="#1F2937",
+            anchor="w", justify="left", wraplength=560,
+        )
+        self.feedback_lbl.pack(side="left", fill="x", expand=True)
+        tk.Button(bottom, text="關閉", font=(FONT, 9), width=10, command=self.close).pack(side="right", padx=(8, 0))
+
+    def _selected_site_hint(self) -> str:
+        return code_of(self.site_choice.get(), AUTH_SITE_CHOICES)
+
+    def _set_feedback(self, text: str, ok: bool = True) -> None:
+        self.feedback.set(text)
+        try:
+            self.feedback_lbl.config(fg="#166534" if ok else "#B91C1C")
+        except tk.TclError:
+            pass
+
+    def _start_sync_server(self) -> None:
+        try:
+            self.server.start()
+            self.sync_status.set(
+                f"● 本機同步接收中（{SYNC_HOST}:{SYNC_PORT}）— 請到瀏覽器點擴充圖示按「同步」"
+            )
+            self.sync_status_lbl.config(fg="#166534")
+            self.retry_sync_btn.pack_forget()
+        except OSError as exc:
+            self.sync_status.set(f"● 無法啟動本機接收（埠口 {SYNC_PORT} 可能被佔用）：{exc}")
+            self.sync_status_lbl.config(fg="#B91C1C")
+            self.retry_sync_btn.pack(side="left", padx=(8, 0))
+
+    def _handle_synced_from_thread(self, record: AuthRecord) -> None:
+        def update():
+            if not self.win.winfo_exists():
+                return
+            self.refresh_records()
+            self._set_feedback(
+                f"已收到瀏覽器同步：{record.label}（更新時間：{record.updated_at}，共 {record.cookie_count} 筆 Cookie）",
+                ok=True,
+            )
+            self.on_changed(record)
+
+        try:
+            self.win.after(0, update)
+        except tk.TclError:
+            pass
+
+    def refresh_records(self) -> None:
+        for child in self.rows_frame.winfo_children():
+            child.destroy()
+        for rec in list_auth_records():
+            row = tk.Frame(self.rows_frame)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=rec.label, font=(FONT, 9, "bold"), width=12, anchor="w").pack(side="left")
+            if rec.exists:
+                status_text = f"已儲存（{rec.cookie_count} 筆）" if rec.cookie_count else "已儲存"
+                status_fg = "#166534"
+                time_text = rec.updated_at or "—"
+                source_text = rec.source or "—"
+            else:
+                status_text = "尚未設定"
+                status_fg = "#6B7280"
+                time_text = "—"
+                source_text = "—"
+            tk.Label(row, text=status_text, font=(FONT, 9), fg=status_fg, width=14, anchor="w").pack(side="left")
+            tk.Label(row, text=time_text, font=("Consolas", 9), fg="#1F2937", width=20, anchor="w").pack(side="left")
+            tk.Label(row, text=source_text, font=(FONT, 9), fg="#4B5563", anchor="w").pack(
+                side="left", fill="x", expand=True
+            )
+            btn = tk.Button(
+                row, text="清除", font=(FONT, 8), width=6,
+                state="normal" if rec.exists else "disabled",
+                command=lambda s=rec.site, lbl=rec.label: self._clear_site(s, lbl),
+            )
+            btn.pack(side="right")
+
+    def _clear_site(self, site: str, label: str) -> None:
+        if not messagebox.askyesno("清除憑證", f"確定要清除已儲存的 {label} 登入憑證嗎？", parent=self.win):
+            return
+        clear_site_cookies(site)
+        self.refresh_records()
+        self._set_feedback(f"已清除 {label} 的登入憑證。", ok=True)
+        self.on_changed(None)
+
+    def _open_extension_folder(self) -> None:
+        folder = browser_extension_dir()
+        if not folder.is_dir():
+            messagebox.showerror("錯誤", f"找不到擴充功能資料夾：\n{folder}", parent=self.win)
+            return
+        try:
+            open_folder(folder)
+            self._set_feedback(f"已開啟擴充資料夾：{folder}", ok=True)
+        except Exception as exc:
+            messagebox.showerror("錯誤", f"無法開啟資料夾：\n{exc}", parent=self.win)
+
+    def _copy_text(self, value: str, note: str) -> None:
+        self.win.clipboard_clear()
+        self.win.clipboard_append(value)
+        self.win.update()
+        self._set_feedback(note, ok=True)
+
+    def _import_curl_clipboard(self) -> None:
+        try:
+            raw = self.win.clipboard_get()
+        except tk.TclError:
+            self._set_feedback("剪貼簿裡沒有文字。請先在瀏覽器複製 cURL。", ok=False)
+            return
+        try:
+            rec = import_from_curl_text(raw, site_hint=self._selected_site_hint())
+        except Exception as exc:
+            self._set_feedback(str(exc), ok=False)
+            messagebox.showerror("匯入失敗", str(exc), parent=self.win)
+            return
+        self.refresh_records()
+        self._set_feedback(
+            f"已從 cURL 更新 {rec.label} 登入憑證（{rec.updated_at}，共 {rec.cookie_count} 筆 Cookie）。",
+            ok=True,
+        )
+        self.on_changed(rec)
+
+    def _import_latest_downloads(self) -> None:
+        try:
+            found, records = import_latest_from_downloads(site_hint=self._selected_site_hint())
+        except Exception as exc:
+            self._set_feedback(str(exc), ok=False)
+            messagebox.showerror("找不到檔案", str(exc), parent=self.win)
+            return
+        self.refresh_records()
+        summary = "、".join(f"{r.label}（{r.updated_at}）" for r in records)
+        self._set_feedback(f"已從 {found.name} 匯入：{summary}", ok=True)
+        self.on_changed(records[0] if records else None)
+
+    def _import_pick_file(self) -> None:
+        selected = filedialog.askopenfilename(
+            parent=self.win,
+            filetypes=[("cookies", "*.txt"), ("所有檔案", "*.*")],
+        )
+        if not selected:
+            return
+        try:
+            records = import_from_cookie_file(Path(selected), site_hint=self._selected_site_hint())
+        except Exception as exc:
+            self._set_feedback(str(exc), ok=False)
+            messagebox.showerror("匯入失敗", str(exc), parent=self.win)
+            return
+        self.refresh_records()
+        summary = "、".join(f"{r.label}（{r.updated_at}）" for r in records)
+        self._set_feedback(f"已匯入 {Path(selected).name}：{summary}", ok=True)
+        self.on_changed(records[0] if records else None)
+
+    def focus(self) -> None:
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        self.server.stop()
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("YouTube 下載與字幕工具")
+        root.title(f"YouTube 下載與字幕工具 v{APP_VERSION}")
         root.geometry("880x760")
         root.minsize(760, 640)
         DEFAULT_DOWNLOADS.mkdir(parents=True, exist_ok=True)
@@ -131,6 +449,14 @@ class App:
         self.translate_last = DEFAULT_DOWNLOADS
         self.mux_last = DEFAULT_DOWNLOADS
         self._busy = {"dl": False, "whisper": False, "translate": False, "mux": False}
+        self._auth_dialog: AuthDialog | None = None
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self):
+        if self._auth_dialog is not None:
+            self._auth_dialog.close()
+            self._auth_dialog = None
+        self.root.destroy()
 
     def _label(self, parent, text, pady=(12, 4)):
         tk.Label(parent, text=text, font=(FONT, 10, "bold"), anchor="w").pack(anchor="w", padx=16, pady=pady)
@@ -227,8 +553,8 @@ class App:
         return False
 
     def _build_download(self, tab):
-        self._label(tab, "YouTube 網址", (16, 4))
-        self._hint(tab, "可同時勾選 MP4 與 MP3。兩個都勾時，會先下載影片，再從影片轉出 MP3。")
+        self._label(tab, "影片網址（YouTube / TwitCasting 存檔）", (16, 4))
+        self._hint(tab, "支援 YouTube 與 TwitCasting 已結束的直播存檔（/movie/編號）。同時勾選 MP4 與 MP3 時，會先下載影片再轉出 MP3。")
         row = tk.Frame(tab)
         row.pack(fill="x", padx=16)
         self.dl_url = tk.StringVar()
@@ -251,24 +577,17 @@ class App:
             values=[label for _, label in VIDEO_QUALITY_CHOICES],
         ).pack(anchor="w", padx=16)
 
-        self._label(tab, "帳號權限")
-        self._hint(tab, "按按鈕會在你正在使用的 Chrome 或 Edge 加一個分頁。要帶著登入下載，請改選 Firefox。程式不接收密碼。")
-        self.dl_login = tk.StringVar(value=dict(LOGIN_CHOICES)["none"])
-        self.dl_login.trace_add("write", lambda *_: self._sync_cookie_row())
-        self.login_combo = ttk.Combobox(
-            tab, textvariable=self.dl_login, state="readonly", width=18,
-            values=[label for _, label in LOGIN_CHOICES],
-        )
-        self.login_combo.pack(anchor="w", padx=16)
-        self.login_btn = tk.Button(tab, text="在目前的瀏覽器開分頁", font=(FONT, 9), command=self._open_login_browser)
-        self.dl_cookie = tk.StringVar()
-        self.cookie_row = tk.Frame(tab)
-        tk.Entry(self.cookie_row, textvariable=self.dl_cookie, font=("Consolas", 10)).pack(
-            side="left", fill="x", expand=True, ipady=4
-        )
-        tk.Button(self.cookie_row, text="選擇 cookies", font=(FONT, 9), command=self._choose_cookies).pack(
-            side="left", padx=(8, 0)
-        )
+        self._label(tab, "登入憑證")
+        self._hint(tab, "若已儲存對應網站的登入憑證會自動使用，沒有則直接以未登入狀態下載。程式不接收密碼。")
+        self.login_row = tk.Frame(tab)
+        self.login_row.pack(fill="x", padx=16)
+        tk.Button(
+            self.login_row, text="管理登入憑證", font=(FONT, 9), command=self._open_auth_dialog
+        ).pack(side="left", ipadx=8)
+        self.auth_summary = tk.StringVar(value=format_auth_summary())
+        tk.Label(
+            self.login_row, textvariable=self.auth_summary, font=(FONT, 9), fg="#374151", anchor="w", justify="left"
+        ).pack(side="left", padx=(10, 0), fill="x", expand=True)
 
         self._label(tab, "輸出位置")
         self._hint(tab, "資料夾和檔名是「上傳日＋影片名稱-頻道名稱」。來源網址會寫進詳細資料的註解。")
@@ -474,31 +793,21 @@ class App:
 
         return paste
 
-    def _sync_cookie_row(self):
-        key = match_login(self.dl_login.get())
-        if key == "file":
-            self.cookie_row.pack(fill="x", padx=16, pady=(6, 0), after=self.login_combo)
-        else:
-            self.cookie_row.pack_forget()
-        if key in ("chrome", "edge"):
-            self.login_btn.pack(anchor="w", padx=16, pady=(6, 0), after=self.login_combo)
-        else:
-            self.login_btn.pack_forget()
+    def _refresh_auth_summary(self, updated: AuthRecord | None = None):
+        self.auth_summary.set(format_auth_summary())
+        if updated is not None:
+            self.dl_status.set(f"已更新 {updated.label} 登入憑證（{updated.updated_at}）。")
 
-    def _open_login_browser(self):
-        try:
-            open_login_browser(self.dl_login.get(), self.dl_url.get())
-        except Exception as exc:
-            messagebox.showerror("錯誤", str(exc))
-            return
-        self.dl_status.set("已在目前的瀏覽器加上分頁。")
-
-    def _choose_cookies(self):
-        selected = filedialog.askopenfilename(
-            filetypes=[("cookies", "*.txt"), ("所有檔案", "*.*")],
-        )
-        if selected:
-            self.dl_cookie.set(selected)
+    def _open_auth_dialog(self):
+        if self._auth_dialog is not None:
+            try:
+                if self._auth_dialog.win.winfo_exists():
+                    self._auth_dialog.focus()
+                    return
+            except tk.TclError:
+                pass
+            self._auth_dialog = None
+        self._auth_dialog = AuthDialog(self.root, on_changed=self._refresh_auth_summary)
 
     def _choose_dir(self, variable: tk.StringVar):
         selected = filedialog.askdirectory(initialdir=variable.get() or str(DEFAULT_DOWNLOADS))
@@ -611,11 +920,6 @@ class App:
         if not want_mp4 and not want_mp3:
             messagebox.showwarning("提示", "請至少勾選 MP4 或 MP3。")
             return
-        login = match_login(self.dl_login.get())
-        cookie_file = self.dl_cookie.get().strip().strip('"')
-        if login == "file" and not Path(cookie_file).is_file():
-            messagebox.showwarning("提示", "請選擇從瀏覽器匯出的 cookies.txt。")
-            return
         report = self._report(self.dl_status, self.dl_log)
 
         def worker():
@@ -623,8 +927,7 @@ class App:
                 result = download_media(
                     url, base, want_mp4, want_mp3, report, self.dl_stop,
                     video_quality=match_video_quality(self.dl_quality.get()),
-                    login=login,
-                    cookie_file=cookie_file,
+                    login="saved",
                 )
                 self.dl_last = result.folder
                 names = [path.name for path in (result.mp4, result.mp3) if path]

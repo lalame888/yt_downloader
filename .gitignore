@@ -8,6 +8,7 @@ release/
 release.zip
 
 downloads/
+auth_store/
 cookies.txt
 browser_profile/
 *.ffmpeg.log

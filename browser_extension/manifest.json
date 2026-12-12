@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "影片下載工具 — 登入同步",
+  "version": "1.0.2",
+  "description": "將 Chrome 或 Edge 目前已登入的 TwitCasting / YouTube 登入憑證安全同步至本機下載工具（僅傳送至 127.0.0.1）。",
+  "permissions": [
+    "cookies",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "*://twitcasting.tv/*",
+    "*://*.twitcasting.tv/*",
+    "*://youtube.com/*",
+    "*://*.youtube.com/*",
+    "*://google.com/*",
+    "*://*.google.com/*",
+    "*://youtu.be/*",
+    "*://*.youtu.be/*",
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_title": "同步登入到下載工具",
+    "default_popup": "popup.html"
+  }
+}
