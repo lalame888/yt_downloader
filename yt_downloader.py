@@ -1,4 +1,4 @@
-"""YouTube 下載、Whisper 字幕、字幕翻譯、字幕封入影片。"""
+"""YouTube 下載、語音轉字幕、字幕翻譯、字幕封入影片。"""
 
 from __future__ import annotations
 
@@ -15,13 +15,17 @@ from media_tools import (
     WHISPER_LANGS,
     WHISPER_MODELS,
     JobStopped,
-    check_whisper_environment,
+    check_speech_environment,
+    is_cohere_transcribe,
     download_media,
     install_requirements,
     is_stopped,
     BURN_SIZE_CHOICES,
+    LOGIN_CHOICES,
     VIDEO_QUALITY_CHOICES,
     match_burn_size,
+    match_login,
+    open_login_browser,
     match_code,
     match_model,
     match_video_quality,
@@ -247,6 +251,25 @@ class App:
             values=[label for _, label in VIDEO_QUALITY_CHOICES],
         ).pack(anchor="w", padx=16)
 
+        self._label(tab, "帳號權限")
+        self._hint(tab, "按按鈕會在你正在使用的 Chrome 或 Edge 加一個分頁。要帶著登入下載，請改選 Firefox。程式不接收密碼。")
+        self.dl_login = tk.StringVar(value=dict(LOGIN_CHOICES)["none"])
+        self.dl_login.trace_add("write", lambda *_: self._sync_cookie_row())
+        self.login_combo = ttk.Combobox(
+            tab, textvariable=self.dl_login, state="readonly", width=18,
+            values=[label for _, label in LOGIN_CHOICES],
+        )
+        self.login_combo.pack(anchor="w", padx=16)
+        self.login_btn = tk.Button(tab, text="在目前的瀏覽器開分頁", font=(FONT, 9), command=self._open_login_browser)
+        self.dl_cookie = tk.StringVar()
+        self.cookie_row = tk.Frame(tab)
+        tk.Entry(self.cookie_row, textvariable=self.dl_cookie, font=("Consolas", 10)).pack(
+            side="left", fill="x", expand=True, ipady=4
+        )
+        tk.Button(self.cookie_row, text="選擇 cookies", font=(FONT, 9), command=self._choose_cookies).pack(
+            side="left", padx=(8, 0)
+        )
+
         self._label(tab, "輸出位置")
         self._hint(tab, "資料夾和檔名是「上傳日＋影片名稱-頻道名稱」。來源網址會寫進詳細資料的註解。")
         self.dl_path = tk.StringVar(value=str(DEFAULT_DOWNLOADS))
@@ -299,19 +322,27 @@ class App:
         ttk.Combobox(options, textvariable=self.whisper_model, width=36, values=[item[1] for item in WHISPER_MODELS]).grid(
             row=1, column=1, sticky="w", padx=(16, 0), pady=(4, 0)
         )
-        self._hint(tab, "可從清單選，或直接填模型名稱。之後出的新模型，填官方名稱即可，例如 distil-large-v3。")
+        self._hint(tab, "可選 Whisper，或選 Cohere Transcribe 2。Whisper 也可直接填模型名稱，例如 distil-large-v3。")
 
         self._label(tab, "提示語（可空白）", (10, 4))
         self.whisper_prompt = tk.StringVar()
-        tk.Entry(tab, textvariable=self.whisper_prompt, font=(FONT, 10)).pack(fill="x", padx=16, ipady=3)
-        self._hint(tab, "日文通常留空。若辨識中文卻變成簡體，可填「以下是繁體中文的句子。」")
+        self.whisper_prompt_entry = tk.Entry(tab, textvariable=self.whisper_prompt, font=(FONT, 10))
+        self.whisper_prompt_entry.pack(fill="x", padx=16, ipady=3)
+        self._hint(tab, "只給 Whisper 用。日文通常留空。若辨識中文卻變成簡體，可填「以下是繁體中文的句子。」")
 
         flags = tk.Frame(tab)
         flags.pack(anchor="w", padx=16, pady=(8, 0))
         self.reuse_mp3 = tk.BooleanVar(value=True)
         self.skip_srt = tk.BooleanVar(value=False)
+        self.transcribe_clean = tk.BooleanVar(value=False)
         ttk.Checkbutton(flags, text="已有 MP3 時直接使用", variable=self.reuse_mp3).pack(side="left", padx=(0, 16))
-        ttk.Checkbutton(flags, text="已有字幕時略過", variable=self.skip_srt).pack(side="left")
+        ttk.Checkbutton(flags, text="已有字幕時略過", variable=self.skip_srt).pack(side="left", padx=(0, 16))
+        self.transcribe_clean_btn = ttk.Checkbutton(
+            flags, text="去除口語贅詞（Transcribe 2）", variable=self.transcribe_clean,
+        )
+        self.transcribe_clean_btn.pack(side="left")
+        self.whisper_model.trace_add("write", self._sync_speech_model)
+        self._sync_speech_model()
 
         self._label(tab, "輸出位置")
         self._hint(tab, "網址會存到「這個資料夾/上傳日＋影片名稱-頻道名稱/」。本機檔案若已在此資料夾裡，字幕會寫在檔案旁邊。")
@@ -407,7 +438,7 @@ class App:
             values=[label for _, label in BURN_SIZE_CHOICES],
         ).pack(anchor="w", padx=16)
 
-        self.mux_preview = tk.StringVar(value="產出檔名：原檔名(中文字幕).mp4，放在來源旁邊。")
+        self.mux_preview = tk.StringVar(value="產出檔名：【中日字幕】原檔名.mp4，放在來源旁邊。")
         tk.Label(tab, textvariable=self.mux_preview, font=(FONT, 9), fg="#6B7280", anchor="w", justify="left", wraplength=820).pack(
             anchor="w", padx=16, pady=(10, 0)
         )
@@ -442,6 +473,32 @@ class App:
                 pass
 
         return paste
+
+    def _sync_cookie_row(self):
+        key = match_login(self.dl_login.get())
+        if key == "file":
+            self.cookie_row.pack(fill="x", padx=16, pady=(6, 0), after=self.login_combo)
+        else:
+            self.cookie_row.pack_forget()
+        if key in ("chrome", "edge"):
+            self.login_btn.pack(anchor="w", padx=16, pady=(6, 0), after=self.login_combo)
+        else:
+            self.login_btn.pack_forget()
+
+    def _open_login_browser(self):
+        try:
+            open_login_browser(self.dl_login.get(), self.dl_url.get())
+        except Exception as exc:
+            messagebox.showerror("錯誤", str(exc))
+            return
+        self.dl_status.set("已在目前的瀏覽器加上分頁。")
+
+    def _choose_cookies(self):
+        selected = filedialog.askopenfilename(
+            filetypes=[("cookies", "*.txt"), ("所有檔案", "*.*")],
+        )
+        if selected:
+            self.dl_cookie.set(selected)
 
     def _choose_dir(self, variable: tk.StringVar):
         selected = filedialog.askdirectory(initialdir=variable.get() or str(DEFAULT_DOWNLOADS))
@@ -483,7 +540,7 @@ class App:
     def _sync_mux_preview(self):
         raw = self.mux_media.get().strip().strip('"')
         if not raw:
-            self.mux_preview.set("產出檔名：原檔名(中文字幕).mp4，放在來源旁邊。")
+            self.mux_preview.set("產出檔名：【中日字幕】原檔名.mp4，放在來源旁邊。")
             return
         path = Path(raw)
         name = mux_output_stem(path) + ".mp4"
@@ -554,6 +611,11 @@ class App:
         if not want_mp4 and not want_mp3:
             messagebox.showwarning("提示", "請至少勾選 MP4 或 MP3。")
             return
+        login = match_login(self.dl_login.get())
+        cookie_file = self.dl_cookie.get().strip().strip('"')
+        if login == "file" and not Path(cookie_file).is_file():
+            messagebox.showwarning("提示", "請選擇從瀏覽器匯出的 cookies.txt。")
+            return
         report = self._report(self.dl_status, self.dl_log)
 
         def worker():
@@ -561,6 +623,8 @@ class App:
                 result = download_media(
                     url, base, want_mp4, want_mp3, report, self.dl_stop,
                     video_quality=match_video_quality(self.dl_quality.get()),
+                    login=login,
+                    cookie_file=cookie_file,
                 )
                 self.dl_last = result.folder
                 names = [path.name for path in (result.mp4, result.mp3) if path]
@@ -589,26 +653,57 @@ class App:
         done.wait()
         return answer["ok"]
 
-    def _ensure_whisper_ready(self, report) -> bool:
+    def _sync_speech_model(self, *_args):
+        raw = self.whisper_model.get()
+        chosen = match_model(raw) or raw
+        cohere = is_cohere_transcribe(chosen)
+        try:
+            self.whisper_prompt_entry.config(state="disabled" if cohere else "normal")
+            self.transcribe_clean_btn.config(state="normal" if cohere else "disabled")
+        except tk.TclError:
+            pass
+
+    def _ensure_whisper_ready(self, report, model_size: str) -> tuple[bool, bool]:
         report("正在檢查語音辨識環境...")
-        ready = check_whisper_environment()
+        ready = check_speech_environment(model_size)
         for line in ready.lines:
             report(line)
         if ready.ok:
-            return True
+            return True, False
         report("環境尚未就緒，先不要開始轉字幕。")
         if ready.requirement and self._ask_yes("環境尚未就緒", ready.summary + "\n\n要現在安裝嗎？"):
             report(f"開始安裝 {ready.requirement}")
-            install_requirements(ready.requirement, report, self.whisper_stop)
+            try:
+                install_requirements(ready.requirement, report, self.whisper_stop)
+            except Exception as exc:
+                if is_stopped(exc):
+                    raise
+                report(f"自動安裝失敗：{exc}")
+                if ready.can_fallback_cpu and self._ask_yes(
+                    "改用 CPU 繼續？",
+                    f"顯示卡程式庫沒有安裝成功：\n{exc}\n\n要改用 CPU 繼續轉字幕嗎？（速度會慢很多，但可以執行）",
+                ):
+                    report("改用 CPU 繼續辨識（速度會慢很多）。")
+                    return True, True
+                if ready.can_fallback_cpu:
+                    self._finish_error(f"安裝失敗：{exc}")
+                    return False, False
+                raise
             report("安裝完成，重新檢查環境...")
-            ready = check_whisper_environment()
+            ready = check_speech_environment(model_size)
             for line in ready.lines:
                 report(line)
             if ready.ok:
                 report("環境檢查通過，開始辨識。")
-                return True
+                return True, False
+        if ready.can_fallback_cpu and self._ask_yes(
+            "改用 CPU 繼續？",
+            "目前無法使用 NVIDIA 顯示卡程式庫。\n改用 CPU 執行語音辨識會慢很多，但仍可產生字幕。\n\n要改用 CPU 繼續轉字幕嗎？",
+        ):
+            report("未啟用顯示卡程式庫，改用 CPU 繼續辨識。")
+            return True, True
         self._finish_error(ready.summary)
-        return False
+        return False, False
 
     def start_whisper(self):
         source = self.whisper_source.get().strip().strip('"')
@@ -628,15 +723,19 @@ class App:
         prompt = self.whisper_prompt.get()
         reuse_mp3 = bool(self.reuse_mp3.get())
         skip_srt = bool(self.skip_srt.get())
+        transcript_mode = "clean" if self.transcribe_clean.get() and is_cohere_transcribe(model_size) else "verbatim"
         report = self._report(self.whisper_status, self.whisper_log)
 
         def worker():
             try:
-                if not self._ensure_whisper_ready(report):
+                ok, force_cpu = self._ensure_whisper_ready(report, model_size)
+                if not ok:
                     return
                 srt_path = transcribe_source(
                     source, is_url, base, language, model_size, prompt, reuse_mp3, skip_srt, report, self.whisper_stop,
                     skip_env_check=True,
+                    transcript_mode=transcript_mode,
+                    force_cpu=force_cpu,
                 )
                 self.whisper_last = srt_path.parent
                 report(f"完成：{srt_path.name}")

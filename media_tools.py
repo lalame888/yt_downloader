@@ -27,7 +27,22 @@ WHISPER_MODELS = [
     ("medium", "medium（約 1.5GB）"),
     ("large-v3", "large-v3（最準、最慢，約 3GB）"),
     ("large-v3-turbo", "turbo（速度較快）"),
+    ("cohere-transcribe-2.0-nano", "Transcribe 2 Nano（450M，較輕）"),
+    ("cohere-transcribe-2.0", "Transcribe 2（2B，較準）"),
 ]
+
+_TRANSCRIBE_REPOS = {
+    "cohere-transcribe-2.0": "CohereLabs/cohere-transcribe-2.0",
+    "cohere-transcribe-2.0-nano": "CohereLabs/cohere-transcribe-2.0-nano",
+}
+_TRANSCRIBE_LANGS = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
+_SLICE_MAX = 30.0
+_SLICE_ONE_SHOT = 32.0
+_STICK_BEFORE = set(",.;:!?)]}，。、；：！？）】」』％%")
+_STICK_AFTER = set("([{（【「『")
+_SENTENCE_END = ("。", "！", "？", "!", "?", "…")
+_cohere_lock = threading.Lock()
+_cohere_loaded: dict = {}
 
 TRANSLATE_LANGS = [
     ("ja", "日文"),
@@ -94,6 +109,7 @@ class EnvReport:
     lines: list[str]
     fix: str = ""
     requirement: str = ""
+    can_fallback_cpu: bool = False
 
     @property
     def summary(self) -> str:
@@ -128,6 +144,27 @@ def match_model(text: str) -> str | None:
     if _MODEL_ID.fullmatch(raw):
         return raw
     return None
+
+
+def transcribe_repo(model_size: str) -> str | None:
+    """Whisper 以外的 Cohere Transcribe 2 模型。回傳 Hugging Face 名稱或本機資料夾。"""
+    raw = (model_size or "").strip().strip('"')
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if path.exists() and path.name.lower().startswith("cohere-transcribe"):
+        return str(path)
+    key = raw.replace("\\", "/")
+    leaf = key.split("/")[-1].lower()
+    if leaf in _TRANSCRIBE_REPOS and "/" not in key:
+        return _TRANSCRIBE_REPOS[leaf]
+    if leaf.startswith("cohere-transcribe"):
+        return key if "/" in key else "CohereLabs/" + leaf
+    return None
+
+
+def is_cohere_transcribe(model_size: str) -> bool:
+    return transcribe_repo(model_size) is not None
 
 
 def language_label(code: str, pairs: list[tuple[str, str]]) -> str:
@@ -218,25 +255,399 @@ class VideoInfo:
     url: str
 
 
-def probe_video(url: str) -> VideoInfo:
+LOGIN_CHOICES = (
+    ("none", "不使用"),
+    ("chrome", "Chrome"),
+    ("edge", "Edge"),
+    ("firefox", "Firefox"),
+    ("file", "cookies 檔"),
+)
+
+
+def match_login(text: str) -> str:
+    raw = (text or "").strip()
+    for key, label in LOGIN_CHOICES:
+        if raw == key or raw == label:
+            return key
+    return "none"
+
+
+def login_label(login: str) -> str:
+    key = match_login(login)
+    return dict(LOGIN_CHOICES)[key]
+
+
+_LOGIN_BROWSERS = {
+    "chrome": {
+        "process": "chrome.exe",
+        "user_data": ("Google", "Chrome", "User Data"),
+        "paths": (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ),
+    },
+    "edge": {
+        "process": "msedge.exe",
+        "user_data": ("Microsoft", "Edge", "User Data"),
+        "paths": (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ),
+    },
+}
+_LOGIN_COOKIE_NAMES = {"SID", "HSID", "SSID", "SAPISID", "APISID", "LOGIN_INFO", "__Secure-1PSID", "__Secure-3PSID"}
+
+
+def _find_browser(key: str) -> Path:
+    spec = _LOGIN_BROWSERS[key]
+    candidates = [Path(path) for path in spec["paths"]]
+    local = os.environ.get("LOCALAPPDATA", "")
+    if key == "chrome" and local:
+        candidates.insert(0, Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe")
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise RuntimeError(f"找不到 {login_label(key)}。請先安裝，或改選另一個瀏覽器。")
+
+
+def _browser_user_data(key: str) -> Path:
+    local = os.environ.get("LOCALAPPDATA", "")
+    return Path(local).joinpath(*_LOGIN_BROWSERS[key]["user_data"])
+
+
+def _profile_directory(key: str) -> str:
+    try:
+        import json
+
+        state = json.loads((_browser_user_data(key) / "Local State").read_text(encoding="utf-8"))
+        name = str((state.get("profile") or {}).get("last_used") or "")
+    except (OSError, ValueError):
+        name = ""
+    if name and "\\" not in name and "/" not in name and name not in {".", ".."}:
+        return name
+    return "Default"
+
+
+def _has_youtube_login(cookies: list[dict]) -> bool:
+    for item in cookies:
+        domain = str(item.get("domain") or "")
+        if "youtube.com" not in domain and "google.com" not in domain:
+            continue
+        if item.get("name") in _LOGIN_COOKIE_NAMES and item.get("value"):
+            return True
+    return False
+
+
+def _write_netscape(cookies: list[dict], path: Path) -> None:
+    lines = ["# Netscape HTTP Cookie File", ""]
+    for item in cookies:
+        domain = str(item.get("domain") or "")
+        if "youtube.com" not in domain and "google.com" not in domain and "youtu.be" not in domain:
+            continue
+        name = str(item.get("name") or "")
+        value = str(item.get("value") or "")
+        if not name or any(char in value or char in name for char in "\r\n\t"):
+            continue
+        host = f"#HttpOnly_{domain}" if item.get("httpOnly") else domain
+        flag = "TRUE" if domain.startswith(".") else "FALSE"
+        secure = "TRUE" if item.get("secure") else "FALSE"
+        expires = item.get("expires") or 0
+        expires = "0" if not isinstance(expires, (int, float)) or expires < 0 else str(int(expires))
+        cookie_path = str(item.get("path") or "/")
+        lines.append("\t".join((host, flag, cookie_path, secure, expires, name, value)))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _browser_pids(process_name: str) -> set[int]:
+    text = subprocess.check_output(
+        ["tasklist", "/FI", f"IMAGENAME eq {process_name}", "/FO", "CSV", "/NH"],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_NO_WINDOW,
+    )
+    pids = set()
+    for line in text.splitlines():
+        parts = line.strip().strip('"').split('","')
+        if len(parts) >= 2 and parts[1].isdigit():
+            pids.add(int(parts[1]))
+    return pids
+
+
+def _copy_open_sqlite(source: Path, dest: Path, process_name: str) -> None:
+    """瀏覽器開著時，從它已開啟的資料庫把手複製一份。"""
+    import ctypes
+    from ctypes import wintypes
+
+    ntdll = ctypes.WinDLL("ntdll")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll.NtQuerySystemInformation.restype = ctypes.c_ulong
+    ntdll.NtQueryObject.restype = ctypes.c_ulong
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.DuplicateHandle.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.DuplicateHandle.restype = wintypes.BOOL
+    pids = _browser_pids(process_name)
+    if not pids:
+        raise RuntimeError("瀏覽器目前沒有開著，也讀不到它的登入資料。")
+    probe = Path(os.environ.get("TEMP", ".")) / "yt_type_probe.txt"
+    probe.write_text("probe", encoding="utf-8")
+    probe_handle = int(kernel32.CreateFileW(str(probe), 0x80000000, 7, None, 3, 0, None))
+    status = 0xC0000004
+    length = 1 << 20
+    raw = None
+    count = 0
+    while status == 0xC0000004 and length < 256 << 20:
+        buf = ctypes.create_string_buffer(length)
+        needed = ctypes.c_ulong(0)
+        status = ntdll.NtQuerySystemInformation(64, buf, length, ctypes.byref(needed))
+        if status == 0xC0000004:
+            length = max(length * 2, int(needed.value) + 65536)
+            continue
+        if status != 0:
+            kernel32.CloseHandle(probe_handle)
+            probe.unlink(missing_ok=True)
+            raise RuntimeError("讀不到瀏覽器目前開啟的登入資料。")
+        count = int.from_bytes(buf.raw[:8], "little")
+        raw = memoryview(buf.raw)
+        break
+    if raw is None:
+        kernel32.CloseHandle(probe_handle)
+        probe.unlink(missing_ok=True)
+        raise RuntimeError("讀不到瀏覽器目前開啟的登入資料。")
+    kind = None
+    mine = os.getpid()
+    needle = ""
+    parts = [part.lower() for part in source.parts]
+    for index, part in enumerate(parts):
+        if part == "user data":
+            needle = "\\".join(parts[index:])
+            break
+    processes: dict[int, int] = {}
+    try:
+        for index in range(count):
+            off = 16 + index * 40
+            pid = int.from_bytes(raw[off + 8 : off + 16], "little")
+            handle = int.from_bytes(raw[off + 16 : off + 24], "little")
+            if pid == mine and handle == probe_handle:
+                kind = int.from_bytes(raw[off + 30 : off + 32], "little")
+                break
+        if kind is None:
+            raise RuntimeError("讀不到瀏覽器目前開啟的登入資料。")
+        found = b""
+        for index in range(count):
+            off = 16 + index * 40
+            pid = int.from_bytes(raw[off + 8 : off + 16], "little")
+            if pid not in pids:
+                continue
+            if int.from_bytes(raw[off + 30 : off + 32], "little") != kind:
+                continue
+            handle_value = int.from_bytes(raw[off + 16 : off + 24], "little")
+            if pid not in processes or processes[pid] == 0:
+                processes[pid] = int(kernel32.OpenProcess(0x0040, False, pid) or 0)
+            process = processes[pid]
+            if not process:
+                continue
+            dup = wintypes.HANDLE()
+            ok = kernel32.DuplicateHandle(
+                process,
+                wintypes.HANDLE(handle_value),
+                kernel32.GetCurrentProcess(),
+                ctypes.byref(dup),
+                0,
+                False,
+                0x00000002,
+            )
+            if not ok or not dup.value:
+                continue
+            size = ctypes.c_ulong(0)
+            ntdll.NtQueryObject(dup, 1, None, 0, ctypes.byref(size))
+            name = ""
+            if size.value:
+                name_buf = ctypes.create_string_buffer(size.value + 64)
+                if ntdll.NtQueryObject(dup, 1, name_buf, len(name_buf), ctypes.byref(size)) == 0:
+                    name_len = int.from_bytes(name_buf.raw[0:2], "little")
+                    ptr = int.from_bytes(name_buf.raw[8:16], "little")
+                    if ptr and name_len:
+                        name = ctypes.wstring_at(ptr, name_len // 2)
+            lowered = name.lower()
+            if not needle or needle not in lowered or not lowered.endswith("\\cookies"):
+                kernel32.CloseHandle(dup)
+                continue
+            kernel32.SetFilePointer(dup, 0, None, 0)
+            chunks = []
+            total = 0
+            while total < 80 * 1024 * 1024:
+                block = ctypes.create_string_buffer(1024 * 1024)
+                read = wintypes.DWORD(0)
+                good = kernel32.ReadFile(dup, block, len(block), ctypes.byref(read), None)
+                if not good or read.value == 0:
+                    break
+                chunks.append(block.raw[: read.value])
+                total += read.value
+            kernel32.CloseHandle(dup)
+            found = b"".join(chunks)
+            break
+        if not found.startswith(b"SQLite format 3"):
+            raise RuntimeError("讀不到瀏覽器目前開啟的登入資料。")
+        dest.write_bytes(found)
+    finally:
+        kernel32.CloseHandle(probe_handle)
+        probe.unlink(missing_ok=True)
+        for handle in processes.values():
+            if handle:
+                kernel32.CloseHandle(handle)
+
+
+def _copy_sqlite(source: Path, dest: Path, process_name: str) -> None:
+    import shutil
+
+    try:
+        shutil.copy(source, dest)
+    except PermissionError:
+        _copy_open_sqlite(source, dest, process_name)
+
+
+def open_login_browser(login: str, url: str | None = None) -> None:
+    """在目前已登入的瀏覽器加一個分頁。"""
+    key = match_login(login)
+    if key not in _LOGIN_BROWSERS:
+        raise RuntimeError("請選擇 Chrome 或 Edge。")
+    target = (url or "").strip()
+    if not target.startswith(("http://", "https://")):
+        target = "https://www.youtube.com/"
+    exe = _find_browser(key)
+    subprocess.Popen(
+        [str(exe), f"--profile-directory={_profile_directory(key)}", target],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _login_stays_in_browser(key: str) -> bool:
+    try:
+        import json
+
+        state = json.loads((_browser_user_data(key) / "Local State").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return bool((state.get("os_crypt") or {}).get("app_bound_encrypted_key"))
+
+
+def _login_unavailable(key: str) -> RuntimeError:
+    label = login_label(key)
+    return RuntimeError(f"{label} 把登入留在瀏覽器裡，下載程式拿不到這份登入。請改選 Firefox，它可以直接用目前的登入。")
+
+
+def _chromium_cookie_file(key: str) -> Path:
+    import sqlite3
+    import tempfile
+
+    import yt_dlp.cookies as cookies
+
+    spec = _LOGIN_BROWSERS[key]
+    if _login_stays_in_browser(key):
+        raise _login_unavailable(key)
+    original = cookies._open_database_copy
+
+    def opener(database_path, tmpdir):
+        database_copy_path = os.path.join(tmpdir, "temporary.sqlite")
+        _copy_sqlite(Path(database_path), Path(database_copy_path), spec["process"])
+        return sqlite3.connect(database_copy_path).cursor()
+
+    cookies._open_database_copy = opener
+    try:
+        try:
+            jar = cookies.extract_cookies_from_browser(key)
+        except Exception as exc:
+            raise _login_unavailable(key) from exc
+    finally:
+        cookies._open_database_copy = original
+    rows = [
+        {
+            "domain": cookie.domain,
+            "name": cookie.name,
+            "value": cookie.value or "",
+            "path": cookie.path,
+            "secure": cookie.secure,
+            "expires": cookie.expires or 0,
+            "httpOnly": bool(getattr(cookie, "has_nonstandard_attr", lambda _name: False)("HttpOnly")),
+        }
+        for cookie in jar
+    ]
+    if not _has_youtube_login(rows):
+        raise _login_unavailable(key)
+    handle, name = tempfile.mkstemp(prefix="yt_login_", suffix=".txt")
+    os.close(handle)
+    path = Path(name)
+    try:
+        _write_netscape(rows, path)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _reraise_download(exc: Exception) -> None:
+    if "Could not copy Chrome cookie database" in str(exc):
+        raise RuntimeError("讀不到 Firefox 的登入狀態。請完全關閉 Firefox 後再試。") from exc
+    raise
+
+
+def _use_login(opts: dict, login: str, cookie_file: str | None) -> Path | None:
+    key = match_login(login)
+    if key == "none":
+        return None
+    if key == "file":
+        path = Path((cookie_file or "").strip().strip('"'))
+        if not path.is_file():
+            raise RuntimeError("找不到 cookies 檔。請選擇從瀏覽器匯出的 cookies.txt。")
+        opts["cookiefile"] = str(path)
+        return None
+    if key in _LOGIN_BROWSERS:
+        path = _chromium_cookie_file(key)
+        opts["cookiefile"] = str(path)
+        return path
+    opts["cookiesfrombrowser"] = (key,)
+    return None
+
+
+def probe_video(url: str, login: str = "none", cookie_file: str | None = None) -> VideoInfo:
     import yt_dlp
 
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    if info.get("_type") == "playlist":
-        entries = [item for item in (info.get("entries") or []) if item]
-        if not entries:
-            raise RuntimeError("這個清單裡沒有可下載的影片。")
-        info = entries[0]
-    upload_date = str(info.get("upload_date") or "")
-    if not re.fullmatch(r"\d{8}", upload_date):
-        timestamp = info.get("timestamp") or info.get("release_timestamp")
-        upload_date = time.strftime("%Y%m%d", time.localtime(timestamp)) if timestamp else ""
-    channel = info.get("channel") or info.get("uploader") or info.get("creator") or ""
-    title = media_basename(info.get("title") or "video", upload_date, str(channel))
-    webpage = str(info.get("webpage_url") or url).strip()
-    return VideoInfo(title=title, url=webpage)
+    cookie_tmp = _use_login(opts, login, cookie_file)
+    try:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as exc:
+            _reraise_download(exc)
+        if info.get("_type") == "playlist":
+            entries = [item for item in (info.get("entries") or []) if item]
+            if not entries:
+                raise RuntimeError("這個清單裡沒有可下載的影片。")
+            info = entries[0]
+        upload_date = str(info.get("upload_date") or "")
+        if not re.fullmatch(r"\d{8}", upload_date):
+            timestamp = info.get("timestamp") or info.get("release_timestamp")
+            upload_date = time.strftime("%Y%m%d", time.localtime(timestamp)) if timestamp else ""
+        channel = info.get("channel") or info.get("uploader") or info.get("creator") or ""
+        title = media_basename(info.get("title") or "video", upload_date, str(channel))
+        webpage = str(info.get("webpage_url") or url).strip()
+        return VideoInfo(title=title, url=webpage)
+    finally:
+        if cookie_tmp is not None:
+            cookie_tmp.unlink(missing_ok=True)
 
 
 def probe_title(url: str) -> str:
@@ -289,7 +700,17 @@ def _mp4_format(quality: str) -> str:
     )
 
 
-def _download_one(url: str, folder: Path, title: str, kind: str, on_progress, stop_event, quality: str = "best") -> Path:
+def _download_one(
+    url: str,
+    folder: Path,
+    title: str,
+    kind: str,
+    on_progress,
+    stop_event,
+    quality: str = "best",
+    login: str = "none",
+    cookie_file: str | None = None,
+) -> Path:
     import yt_dlp
 
     started = time.time()
@@ -321,6 +742,7 @@ def _download_one(url: str, folder: Path, title: str, kind: str, on_progress, st
         "no_warnings": True,
         "progress_hooks": [hook],
     }
+    cookie_tmp = _use_login(opts, login, cookie_file)
     metadata = {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": False}
     if kind == "MP4":
         quality = match_video_quality(quality)
@@ -341,16 +763,23 @@ def _download_one(url: str, folder: Path, title: str, kind: str, on_progress, st
         _emit(on_progress, f"開始下載 MP4（{label}）...")
     else:
         _emit(on_progress, f"開始下載 {kind}...")
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    try:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except Exception as exc:
+            _reraise_download(exc)
 
-    found = folder / f"{title}{ext}"
-    if not found.exists():
-        found = _find_fresh(folder, ext, started)
-    if found is None or not found.exists():
-        raise RuntimeError(f"下載結束，但找不到 {kind} 檔案。")
-    _emit(on_progress, f"{kind} 完成：{found.name}")
-    return found
+        found = folder / f"{title}{ext}"
+        if not found.exists():
+            found = _find_fresh(folder, ext, started)
+        if found is None or not found.exists():
+            raise RuntimeError(f"下載結束，但找不到 {kind} 檔案。")
+        _emit(on_progress, f"{kind} 完成：{found.name}")
+        return found
+    finally:
+        if cookie_tmp is not None:
+            cookie_tmp.unlink(missing_ok=True)
 
 
 def _run_ffmpeg(cmd: list[str], stop_event, log_path: Path) -> None:
@@ -479,15 +908,24 @@ def download_media(
     title: str | None = None,
     source_url: str | None = None,
     video_quality: str = "best",
+    login: str = "none",
+    cookie_file: str | None = None,
 ) -> DownloadResult:
     if not want_mp4 and not want_mp3:
         raise RuntimeError("請至少勾選 MP4 或 MP3。")
 
     _check_stop(stop_event)
     page_url = (source_url or url).strip()
+    login = match_login(login)
+    if login == "file":
+        _emit(on_progress, "使用 cookies 檔的 YouTube 登入狀態。")
+    elif login in _LOGIN_BROWSERS:
+        _emit(on_progress, f"讀取目前 {login_label(login)} 的登入狀態。")
+    elif login != "none":
+        _emit(on_progress, f"使用 {login_label(login)} 的 YouTube 登入狀態。")
     if not title:
         _emit(on_progress, "正在讀取影片標題...")
-        probed = probe_video(url)
+        probed = probe_video(url, login, cookie_file)
         title = probed.title
         page_url = probed.url
     title = safe_title(title, limit=140)
@@ -497,7 +935,8 @@ def download_media(
 
     if want_mp4:
         result.mp4 = _download_one(
-            url, folder, title, "MP4", on_progress, stop_event, quality=match_video_quality(video_quality)
+            url, folder, title, "MP4", on_progress, stop_event,
+            quality=match_video_quality(video_quality), login=login, cookie_file=cookie_file,
         )
 
     if want_mp3:
@@ -513,9 +952,13 @@ def download_media(
                 raise
             except Exception as exc:
                 _emit(on_progress, f"從影片轉 MP3 失敗，改為另外下載聲音（{exc}）")
-                result.mp3 = _download_one(url, folder, title, "MP3", on_progress, stop_event)
+                result.mp3 = _download_one(
+                    url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
+                )
         else:
-            result.mp3 = _download_one(url, folder, title, "MP3", on_progress, stop_event)
+            result.mp3 = _download_one(
+                url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
+            )
         if result.mp3 and page_url:
             try:
                 write_mp3_comment(result.mp3, page_url)
@@ -656,15 +1099,28 @@ def _activate_local_packages() -> None:
         sys.path.insert(0, text)
 
 
+_DLL_DIR_HANDLES: dict[str, object] = {}
+
+
+def _register_dll_dir(folder_s: str) -> None:
+    key = folder_s.lower()
+    if key in _DLL_DIR_HANDLES:
+        return
+    try:
+        handle = os.add_dll_directory(folder_s)
+        _DLL_DIR_HANDLES[key] = handle
+    except (OSError, AttributeError):
+        pass
+
+
 def _enable_cuda_dlls() -> None:
-    """把 pip 安裝的 CUDA 程式庫加進搜尋路徑，否則 ctranslate2 找不到 cublas。"""
-    import os
+    """把安裝的 CUDA 程式庫加進搜尋路徑，否則 ctranslate2 找不到 cublas。"""
     import sys
 
     _activate_local_packages()
     path = os.environ.get("PATH", "")
     known = {item.lower() for item in path.split(os.pathsep) if item}
-    for entry in sys.path:
+    for entry in list(sys.path):
         nvidia = Path(entry) / "nvidia"
         if not nvidia.is_dir():
             continue
@@ -672,22 +1128,42 @@ def _enable_cuda_dlls() -> None:
             if not folder.is_dir() or not any(folder.glob("*.dll")):
                 continue
             folder_s = str(folder)
-            try:
-                os.add_dll_directory(folder_s)
-            except (OSError, AttributeError):
-                pass
+            _register_dll_dir(folder_s)
             if folder_s.lower() not in known:
                 path = folder_s + os.pathsep + path
                 known.add(folder_s.lower())
     os.environ["PATH"] = path
 
 
-def _whisper_runtime() -> tuple[str, str]:
+def _enable_torch_dlls() -> None:
+    """打包後用 pip --target 安裝的 PyTorch，要先把 torch\\lib 加進 DLL 搜尋路徑。"""
+    import sys
+
+    _activate_local_packages()
+    path = os.environ.get("PATH", "")
+    known = {item.lower() for item in path.split(os.pathsep) if item}
+    for entry in list(sys.path):
+        folder = Path(entry) / "torch" / "lib"
+        if not folder.is_dir():
+            continue
+        folder_s = str(folder)
+        _register_dll_dir(folder_s)
+        if folder_s.lower() not in known:
+            path = folder_s + os.pathsep + path
+            known.add(folder_s.lower())
+    os.environ["PATH"] = path
+
+
+def _whisper_runtime(*, force_cpu: bool = False) -> tuple[str, str]:
+    if force_cpu:
+        return "cpu", "int8"
     _enable_cuda_dlls()
+    if _missing_cuda_libraries():
+        return "cpu", "int8"
     try:
         import ctranslate2
 
-        if ctranslate2.get_cuda_device_count() > 0:
+        if ctranslate2.get_cuda_device_count() > 0 and ctranslate2.get_supported_compute_types("cuda"):
             return "cuda", "float16"
     except Exception:
         pass
@@ -732,19 +1208,280 @@ def _missing_cuda_libraries() -> list[str]:
     return missing
 
 
+def _probe_pip_command(cmd: list[str]) -> bool:
+    """實際執行 `--version`，排除 Windows 內建的 Microsoft Store 假捷徑（結束代碼 9009）。"""
+    try:
+        proc = subprocess.run(
+            [*cmd, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_NO_WINDOW,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and "pip " in (proc.stdout or "").lower()
+
+
+def _iter_path_executables(name: str) -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if not folder:
+            continue
+        candidate = Path(folder.strip('"')) / name
+        key = str(candidate).lower()
+        if key in seen or not candidate.is_file():
+            continue
+        seen.add(key)
+        found.append(candidate)
+    return found
+
+
 def _pip_command() -> list[str]:
-    import shutil
     import sys
 
     if not getattr(sys, "frozen", False):
         return [sys.executable, "-m", "pip"]
-    py = shutil.which("py")
-    if py:
-        return [py, "-3", "-m", "pip"]
-    python = shutil.which("python")
-    if python and Path(python).resolve() != Path(sys.executable).resolve():
-        return [python, "-m", "pip"]
-    raise RuntimeError("找不到 Python，無法自動安裝。請先安裝 Python 3.11 或以上，並確認命令 py 或 python 可用。")
+
+    self_exe = Path(sys.executable).resolve()
+    major, minor = sys.version_info[:2]
+    candidates: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def add(cmd: list[str]) -> None:
+        try:
+            if Path(cmd[0]).resolve() == self_exe:
+                return
+        except OSError:
+            pass
+        key = tuple(part.lower() for part in cmd)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(cmd)
+
+    # 優先找與打包版同次版本的 Python，避免 C 擴充套件（.pyd）版本不合
+    for py_exe in _iter_path_executables("py.exe"):
+        add([str(py_exe), f"-{major}.{minor}", "-m", "pip"])
+
+    local_roots = [
+        Path(base) / sub
+        for base, sub in (
+            (os.environ.get("LOCALAPPDATA", ""), Path("Programs") / "Python"),
+            (os.environ.get("ProgramFiles", ""), Path(".")),
+        )
+        if base
+    ]
+    preferred_dir = f"Python{major}{minor}"
+    for root in local_roots:
+        exact = root / preferred_dir / "python.exe"
+        if exact.is_file():
+            add([str(exact), "-m", "pip"])
+
+    for py_exe in _iter_path_executables("py.exe"):
+        add([str(py_exe), "-3", "-m", "pip"])
+
+    for exe_name in ("python.exe", "python3.exe"):
+        for py_exe in _iter_path_executables(exe_name):
+            add([str(py_exe), "-m", "pip"])
+
+    for root in local_roots:
+        if not root.is_dir():
+            continue
+        for folder in sorted(root.glob("Python3*"), reverse=True):
+            exe = folder / "python.exe"
+            if exe.is_file():
+                add([str(exe), "-m", "pip"])
+
+    for cmd in candidates:
+        if _probe_pip_command(cmd):
+            return cmd
+
+    raise RuntimeError(
+        f"找不到可用的 Python（Windows 內建的 Microsoft Store 假捷徑無法使用）。\n"
+        f"請先從 python.org 安裝 Python {major}.{minor}（安裝時勾選 Add python.exe to PATH），重開程式後再試。"
+    )
+
+
+def _parse_release_version(text: str) -> tuple[int, ...] | None:
+    """只接受純數字正式版號（例如 12.9.2.10），略過 pre-release。"""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    parts: list[int] = []
+    for piece in raw.split("."):
+        if not piece.isdigit():
+            return None
+        parts.append(int(piece))
+    return tuple(parts)
+
+
+def _version_ge(found: tuple[int, ...], minimum: tuple[int, ...]) -> bool:
+    width = max(len(found), len(minimum))
+    return found + (0,) * (width - len(found)) >= minimum + (0,) * (width - len(minimum))
+
+
+def _resolve_pypi_wheel(package: str, minimum: tuple[int, ...]) -> tuple[str, str, str, int, str]:
+    """從 PyPI 挑選符合最低版本需求的最新 Windows 64-bit wheel。"""
+    import requests
+
+    url = f"https://pypi.org/pypi/{package}/json"
+    try:
+        resp = requests.get(url, timeout=(15, 30), headers={"Accept": "application/json"})
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"無法連線到 PyPI 查詢 {package}：{exc}") from exc
+
+    releases = data.get("releases") or {}
+    best: tuple[tuple[int, ...], str, dict] | None = None
+    for ver_str, files in releases.items():
+        ver_tuple = _parse_release_version(ver_str)
+        if ver_tuple is None or not _version_ge(ver_tuple, minimum):
+            continue
+        for item in files or ():
+            if item.get("yanked"):
+                continue
+            if item.get("packagetype") != "bdist_wheel":
+                continue
+            filename = str(item.get("filename") or "")
+            if not filename.lower().endswith("win_amd64.whl"):
+                continue
+            if best is None or ver_tuple > best[0]:
+                best = (ver_tuple, ver_str, item)
+            break
+
+    if best is None:
+        min_text = ".".join(str(part) for part in minimum)
+        raise RuntimeError(f"在 PyPI 找不到 {package} >= {min_text} 的 Windows 程式庫。")
+
+    _, ver_str, item = best
+    filename = str(item["filename"])
+    dl_url = str(item["url"])
+    size = int(item.get("size") or 0)
+    sha256 = str((item.get("digests") or {}).get("sha256") or "").lower()
+    return ver_str, filename, dl_url, size, sha256
+
+
+def _extract_wheel(wheel_path: Path, target: Path, stop_event: threading.Event | None = None) -> None:
+    import shutil
+    import zipfile
+
+    target_root = target.resolve()
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        for info in zf.infolist():
+            _check_stop(stop_event)
+            if info.is_dir():
+                continue
+            dest = (target_root / info.filename).resolve()
+            try:
+                dest.relative_to(target_root)
+            except ValueError as exc:
+                raise RuntimeError(f"套件檔案路徑異常：{info.filename}") from exc
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+            except PermissionError:
+                # 若該 DLL 剛好已被載入且檔案存在，沿用既有檔案
+                if not dest.exists():
+                    raise
+
+
+def _download_and_install_wheel(
+    package: str,
+    minimum: tuple[int, ...],
+    target: Path,
+    on_progress,
+    stop_event: threading.Event | None = None,
+) -> None:
+    import hashlib
+    import requests
+
+    _check_stop(stop_event)
+    _emit(on_progress, f"正在查詢 {package} ...")
+    ver_str, filename, dl_url, expected_size, expected_sha256 = _resolve_pypi_wheel(package, minimum)
+    size_mb = expected_size / (1024 * 1024) if expected_size > 0 else 0.0
+    if size_mb > 0:
+        _emit(on_progress, f"開始下載 {package} {ver_str}（約 {size_mb:.0f} MB）...")
+    else:
+        _emit(on_progress, f"開始下載 {package} {ver_str}...")
+
+    target.mkdir(parents=True, exist_ok=True)
+    part = target / f".{filename}.part"
+    hasher = hashlib.sha256()
+    downloaded = 0
+    last_report = 0.0
+    try:
+        with requests.get(dl_url, stream=True, timeout=(15, 60)) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("Content-Length") or expected_size or 0)
+            with open(part, "wb") as handle:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    _check_stop(stop_event)
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if now - last_report >= 1.0:
+                        last_report = now
+                        done_mb = downloaded / (1024 * 1024)
+                        if total > 0:
+                            total_mb = total / (1024 * 1024)
+                            pct = min(100, int(downloaded * 100 / total))
+                            _emit(on_progress, f"下載 {package}：{done_mb:.0f} / {total_mb:.0f} MB（{pct}%）", False)
+                        else:
+                            _emit(on_progress, f"下載 {package}：{done_mb:.0f} MB", False)
+
+        _check_stop(stop_event)
+        if expected_sha256 and hasher.hexdigest().lower() != expected_sha256:
+            raise RuntimeError(f"{filename} 檔案驗證失敗，下載可能不完整，請重試。")
+
+        _emit(on_progress, f"正在解壓縮 {package} {ver_str} ...")
+        _extract_wheel(part, target, stop_event)
+        _emit(on_progress, f"已完成 {package} {ver_str}。")
+    except JobStopped:
+        raise
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"下載或安裝 {package} 失敗：{exc}") from exc
+    finally:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+
+
+def _cuda_wheel_specs() -> list[tuple[str, tuple[int, ...]]]:
+    missing = set(_missing_cuda_libraries())
+    specs: list[tuple[str, tuple[int, ...]]] = []
+    need_cublas = not missing or "cublas64_12.dll" in missing or "cublasLt64_12.dll" in missing
+    need_cudnn = not missing or "cudnn64_9.dll" in missing
+    if need_cublas:
+        specs.append(("nvidia-cublas-cu12", (12, 4)))
+        specs.append(("nvidia-cuda-nvrtc-cu12", (12, 0)))
+    if need_cudnn:
+        specs.append(("nvidia-cudnn-cu12", (9, 1)))
+    return specs
+
+
+def _install_cuda_wheels(target: Path, on_progress, stop_event: threading.Event | None = None) -> None:
+    """打包版專用：直接從 PyPI 下載 CUDA DLL wheel 解壓到 py_packages，免安裝 Python。"""
+    specs = _cuda_wheel_specs()
+    names = "、".join(pkg for pkg, _ in specs)
+    _emit(on_progress, f"直接下載顯示卡程式庫（免安裝 Python）：{names}")
+    for package, minimum in specs:
+        _download_and_install_wheel(package, minimum, target, on_progress, stop_event)
+    _activate_local_packages()
+    _enable_cuda_dlls()
 
 
 def ensure_runtime() -> int:
@@ -781,15 +1518,9 @@ def ensure_runtime() -> int:
         return 1
 
 
-def install_requirements(filename: str, on_progress, stop_event: threading.Event | None = None) -> None:
-    """安裝 requirements.txt 或 requirements-gpu.txt。打包後的程式會裝到執行檔旁邊的 py_packages。"""
-    if filename not in {"requirements.txt", "requirements-gpu.txt"}:
-        raise RuntimeError(f"無法安裝這個檔案：{filename}")
-    req = resource_path(filename)
-    if not req.is_file():
-        raise RuntimeError(f"找不到 {filename}")
+def _run_pip(arguments: list[str], on_progress, stop_event: threading.Event | None = None) -> None:
     _check_stop(stop_event)
-    cmd = _pip_command() + ["install", "--disable-pip-version-check", "-r", str(req)]
+    cmd = _pip_command() + ["install", "--disable-pip-version-check", *arguments]
     target = local_packages_dir()
     if target is not None:
         target.mkdir(parents=True, exist_ok=True)
@@ -825,6 +1556,44 @@ def install_requirements(filename: str, on_progress, stop_event: threading.Event
         raise RuntimeError(f"安裝沒有完成（結束代碼 {code}）。請看上面的訊息。")
     _activate_local_packages()
     _enable_cuda_dlls()
+    _enable_torch_dlls()
+
+
+def _install_transcribe_torch(on_progress, stop_event: threading.Event | None = None) -> None:
+    """Windows 上 PyPI 的 PyTorch 是 CPU 版。有 NVIDIA 顯示卡時改從 CUDA 12.8 的套件庫安裝。"""
+    if _has_nvidia_gpu():
+        _emit(on_progress, "偵測到 NVIDIA 顯示卡，安裝可使用顯示卡的 PyTorch。檔案約數 GB。")
+        try:
+            _run_pip(
+                ["--upgrade", "torch", "torchaudio", "--index-url", "https://download.pytorch.org/whl/cu128"],
+                on_progress,
+                stop_event,
+            )
+            return
+        except RuntimeError as exc:
+            _emit(on_progress, f"顯示卡版 PyTorch 沒裝成，改裝 CPU 版。辨識會慢很多。（{exc}）")
+    else:
+        _emit(on_progress, "沒有偵測到 NVIDIA 顯示卡，安裝 CPU 版 PyTorch。")
+    _run_pip(["torch", "torchaudio"], on_progress, stop_event)
+
+
+def install_requirements(filename: str, on_progress, stop_event: threading.Event | None = None) -> None:
+    """安裝 requirements.txt、requirements-gpu.txt 或 requirements-transcribe.txt。打包後的程式會裝到執行檔旁邊的 py_packages。"""
+    import sys
+
+    if filename not in {"requirements.txt", "requirements-gpu.txt", "requirements-transcribe.txt"}:
+        raise RuntimeError(f"無法安裝這個檔案：{filename}")
+    target = local_packages_dir()
+    if filename == "requirements-gpu.txt" and target is not None and sys.platform == "win32":
+        _install_cuda_wheels(target, on_progress, stop_event)
+        _emit(on_progress, "安裝完成。")
+        return
+    req = resource_path(filename)
+    if not req.is_file():
+        raise RuntimeError(f"找不到 {filename}")
+    _run_pip(["-r", str(req)], on_progress, stop_event)
+    if filename == "requirements-transcribe.txt":
+        _install_transcribe_torch(on_progress, stop_event)
     _emit(on_progress, "安裝完成。")
 
 
@@ -905,6 +1674,7 @@ def check_whisper_environment() -> EnvReport:
             "這台電腦有 NVIDIA 顯示卡，但 CUDA 程式庫還沒裝好，辨識一開始就會失敗。\n"
             "開始轉字幕時可以選擇現在安裝。顯示卡程式庫約 1GB，需要一些時間。",
             "requirements-gpu.txt",
+            can_fallback_cpu=True,
         )
     try:
         kinds = ctranslate2.get_supported_compute_types("cuda")
@@ -916,15 +1686,142 @@ def check_whisper_environment() -> EnvReport:
             lines,
             "開始轉字幕時可以選擇現在安裝顯示卡程式庫。",
             "requirements-gpu.txt",
+            can_fallback_cpu=True,
         )
     lines.append("環境檢查通過。第一次辨識才會下載你選的模型。")
     return EnvReport(True, lines)
 
 
-def _load_whisper(model_size: str, on_progress):
+def _package_version(name: str) -> tuple[int, ...]:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        raw = version(name)
+    except PackageNotFoundError:
+        return ()
+    parts: list[int] = []
+    for piece in raw.split("."):
+        digits = ""
+        for char in piece:
+            if char.isdigit():
+                digits += char
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def _version_at_least(name: str, minimum: tuple[int, ...]) -> bool:
+    found = _package_version(name)
+    if not found:
+        return False
+    width = max(len(found), len(minimum))
+    padded = found + (0,) * (width - len(found))
+    needed = minimum + (0,) * (width - len(minimum))
+    return padded >= needed
+
+
+def _has_nvidia_gpu() -> bool:
+    try:
+        import ctranslate2
+
+        if int(ctranslate2.get_cuda_device_count() or 0) > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "-L"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and "GPU" in (proc.stdout or "")
+
+
+_TRANSCRIBE_FIX = (
+    "Transcribe 2 需要 PyTorch、torchaudio，以及 transformers 5.27.0 以上。\n"
+    "開始轉字幕時可以選擇現在安裝。有 NVIDIA 顯示卡時會安裝顯示卡版 PyTorch，檔案約數 GB。"
+)
+
+
+def check_transcribe_environment() -> EnvReport:
+    """Transcribe 2 開始前確認 PyTorch 與 transformers。不下載模型。"""
+    _activate_local_packages()
+    _enable_torch_dlls()
+    missing: list[str] = []
+    for module, pip_name in (
+        ("torch", "torch"),
+        ("torchaudio", "torchaudio"),
+        ("transformers", "transformers"),
+        ("imageio_ffmpeg", "imageio-ffmpeg"),
+    ):
+        try:
+            __import__(module)
+        except (ImportError, OSError):
+            missing.append(pip_name)
+    if missing:
+        return EnvReport(
+            False,
+            [f"缺少套件：{'、'.join(missing)}"],
+            _TRANSCRIBE_FIX,
+            "requirements-transcribe.txt",
+        )
+    if not _version_at_least("transformers", (5, 27)):
+        found = ".".join(str(part) for part in _package_version("transformers")) or "未知"
+        return EnvReport(
+            False,
+            [f"transformers 版本為 {found}，Transcribe 2 需要 5.27.0 以上。"],
+            _TRANSCRIBE_FIX,
+            "requirements-transcribe.txt",
+        )
+
+    lines: list[str] = []
+    try:
+        ffmpeg_exe()
+        lines.append("ffmpeg：可用")
+    except Exception as exc:
+        return EnvReport(
+            False,
+            [f"找不到 ffmpeg：{exc}"],
+            "開始轉字幕時可以選擇現在安裝，或在專案資料夾執行：\npip install -r requirements.txt",
+            "requirements.txt",
+        )
+
+    import torch
+
+    if torch.cuda.is_available():
+        try:
+            gpu_name = torch.cuda.get_device_name(0)
+        except Exception:
+            gpu_name = ""
+        lines.append("PyTorch 顯示卡：" + (gpu_name or "可用"))
+    else:
+        lines.append("PyTorch 會使用 CPU。長影片會慢很多，可優先選 Transcribe 2 Nano。")
+        if _has_nvidia_gpu():
+            lines.append("這台電腦有 NVIDIA 顯示卡，但目前的 PyTorch 用不到它。")
+    lines.append("環境檢查通過。第一次辨識才會下載你選的 Transcribe 2 模型。")
+    return EnvReport(True, lines)
+
+
+def check_speech_environment(model_size: str) -> EnvReport:
+    if is_cohere_transcribe(model_size):
+        return check_transcribe_environment()
+    return check_whisper_environment()
+
+
+def _load_whisper(model_size: str, on_progress, *, force_cpu: bool = False):
     whisper_mod = _require("faster_whisper", "faster-whisper", "語音轉字幕")
     _patch_pyav_open()
-    device, compute = _whisper_runtime()
+    device, compute = _whisper_runtime(force_cpu=force_cpu)
     attempts = [(device, compute)]
     if device == "cuda":
         attempts.append(("cuda", "int8_float16"))
@@ -948,13 +1845,15 @@ def transcribe_file(
     initial_prompt: str,
     on_progress,
     stop_event: threading.Event | None = None,
+    *,
+    force_cpu: bool = False,
 ) -> Path:
     audio_path = Path(audio_path)
     srt_path = Path(srt_path)
     if not audio_path.exists():
         raise RuntimeError(f"找不到聲音檔：{audio_path}")
 
-    model, device = _load_whisper(model_size, on_progress)
+    model, device = _load_whisper(model_size, on_progress, force_cpu=force_cpu)
     _check_stop(stop_event)
     _emit(on_progress, "開始辨識。長影片會很久，畫面會跟著目前時間更新。")
     beam_size = 5 if device == "cuda" else 1
@@ -1006,6 +1905,536 @@ def transcribe_file(
     return srt_path
 
 
+def _mostly_cjk(text: str) -> bool:
+    letters = [
+        char
+        for char in text
+        if not char.isspace() and char not in _STICK_BEFORE and char not in _STICK_AFTER
+    ]
+    if not letters:
+        return False
+    cjk = 0
+    for char in letters:
+        code = ord(char)
+        if 0x3040 <= code <= 0x30FF or 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
+            cjk += 1
+    return cjk * 2 >= len(letters)
+
+
+def _use_cjk_join(language: str | None, sample: str) -> bool:
+    if language in {"zh", "ja"}:
+        return True
+    if language:
+        return False
+    return _mostly_cjk(sample)
+
+
+def _join_tokens(tokens: list[str], cjk: bool) -> str:
+    cleaned = [token.strip() for token in tokens if token and token.strip()]
+    if not cleaned:
+        return ""
+    if cjk:
+        return "".join(cleaned)
+    pieces: list[str] = []
+    for token in cleaned:
+        if pieces and (token[0] in _STICK_BEFORE or pieces[-1][-1] in _STICK_AFTER):
+            pieces[-1] += token
+        else:
+            pieces.append(token)
+    return " ".join(pieces)
+
+
+def _ends_sentence(token: str) -> bool:
+    return token.strip().endswith(_SENTENCE_END)
+
+
+def _is_only_punct(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    for char in stripped:
+        code = ord(char)
+        if char.isalnum() or 0x3040 <= code <= 0x30FF or 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
+            return False
+    return True
+
+
+def _ordered_words(result: dict) -> list[dict]:
+    chunks = [item for item in (result.get("chunks") or []) if isinstance(item, dict)]
+    extras = [item for item in (result.get("unaligned_words") or []) if isinstance(item, dict)]
+    if not extras:
+        return chunks
+    total = len(chunks) + len(extras)
+    slots: list[dict | None] = [None] * total
+    for item in extras:
+        try:
+            index = int(item.get("index"))
+        except (TypeError, ValueError):
+            index = -1
+        if index < 0 or index >= total or slots[index] is not None:
+            continue
+        slots[index] = {"text": item.get("text") or "", "timestamp": None}
+    pending = iter(chunks)
+    ordered: list[dict] = []
+    for slot in slots:
+        if slot is None:
+            slot = next(pending, None)
+        if slot is not None:
+            ordered.append(slot)
+    ordered.extend(pending)
+    return ordered
+
+
+def _cues_from_words(words: list[dict], offset: float, language: str | None) -> list[Cue]:
+    sample = "".join(str(word.get("text") or "") for word in words)
+    cjk = _use_cjk_join(language, sample)
+    max_chars = 36 if cjk else 90
+    cues: list[Cue] = []
+    buf_text: list[str] = []
+    buf_start: float | None = None
+    buf_end: float | None = None
+
+    def flush() -> None:
+        nonlocal buf_text, buf_start, buf_end
+        text = _join_tokens(buf_text, cjk)
+        start = buf_start
+        end = buf_end
+        buf_text = []
+        buf_start = None
+        buf_end = None
+        if not text:
+            return
+        if start is None:
+            start = 0.0
+        if end is None or end <= start:
+            end = start + 0.2
+        if _is_only_punct(text):
+            if cues:
+                cues[-1].text += text
+                cues[-1].end = max(cues[-1].end, offset + end)
+            return
+        cues.append(Cue(offset + start, offset + end, text))
+
+    for word in words:
+        text = str(word.get("text") or "").strip()
+        if not text:
+            continue
+        stamp = word.get("timestamp")
+        span: tuple[float, float] | None = None
+        if stamp and len(stamp) >= 2:
+            try:
+                start = float(stamp[0])
+                end = float(stamp[1])
+            except (TypeError, ValueError):
+                start = end = 0.0
+            else:
+                if end < start:
+                    end = start
+                span = (start, end)
+        if buf_text:
+            gap = span[0] - buf_end if span and buf_end is not None else 0.0
+            duration = span[1] - buf_start if span and buf_start is not None else 0.0
+            prospective = _join_tokens(buf_text + [text], cjk)
+            should_break = False
+            if span and buf_end is not None and gap >= 0.8:
+                should_break = True
+            if duration >= 7.0:
+                should_break = True
+            if len(prospective) > max_chars:
+                should_break = True
+            if _ends_sentence(buf_text[-1]) and not _is_only_punct(_join_tokens(buf_text, cjk)):
+                should_break = True
+            if should_break:
+                flush()
+        buf_text.append(text)
+        if span:
+            if buf_start is None:
+                buf_start = span[0]
+            buf_end = span[1]
+        elif buf_start is None:
+            buf_start = 0.0
+            buf_end = 0.2
+    flush()
+    return cues
+
+
+def _slice_end(pos: float, duration: float, quiet_at) -> float:
+    remaining = duration - pos
+    if remaining <= _SLICE_ONE_SHOT:
+        return duration
+    region_end = min(duration, pos + _SLICE_MAX)
+    region_start = min(pos + 22.0, region_end)
+    try:
+        cut = float(quiet_at(region_start, region_end))
+    except (TypeError, ValueError):
+        cut = region_end
+    if cut <= pos + 8.0 or cut > pos + _SLICE_MAX + 0.05:
+        cut = min(duration, pos + _SLICE_MAX)
+    if cut <= pos:
+        cut = min(duration, pos + _SLICE_MAX)
+    return min(duration, cut)
+
+
+def _as_text_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return [str(item) for item in value]
+
+
+def _as_dicts(value) -> list[dict]:
+    if isinstance(value, dict):
+        return [value]
+    if value is None:
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _batch_get(batch, key: str):
+    try:
+        return batch[key]
+    except Exception:
+        return getattr(batch, key, None)
+
+
+def _cohere_language(language: str, on_progress) -> str | None:
+    code = (language or "").strip().lower().replace("_", "-")
+    if code.startswith("zh"):
+        return "zh"
+    if code in _TRANSCRIBE_LANGS:
+        return code
+    if code and code not in {"auto", "none"}:
+        _emit(on_progress, f"Transcribe 2 沒有「{code}」，改為自動判斷語言。")
+    return None
+
+
+def _transcribe_label(repo: str) -> str:
+    leaf = repo.replace("\\", "/").split("/")[-1].lower()
+    if leaf == "cohere-transcribe-2.0":
+        return "Transcribe 2"
+    if leaf == "cohere-transcribe-2.0-nano":
+        return "Transcribe 2 Nano"
+    return leaf
+
+
+def _is_oom(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "out of memory" in text or ("cuda" in text and "memory" in text)
+
+
+def _release_cohere() -> None:
+    model = _cohere_loaded.pop("model", None)
+    _cohere_loaded.pop("processor", None)
+    _cohere_loaded.pop("key", None)
+    if model is not None:
+        del model
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _cuda_dtype(torch_mod):
+    try:
+        if torch_mod.cuda.is_bf16_supported():
+            return torch_mod.bfloat16
+    except Exception:
+        pass
+    return torch_mod.float16
+
+
+def _load_pretrained(factory, repo: str, dtype):
+    try:
+        return factory.from_pretrained(repo, dtype=dtype, low_cpu_mem_usage=True)
+    except TypeError:
+        return factory.from_pretrained(repo, torch_dtype=dtype, low_cpu_mem_usage=True)
+
+
+def _load_cohere(repo: str, on_progress, *, prefer_cuda: bool = True):
+    _enable_torch_dlls()
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    attempts: list[tuple[str, object]] = []
+    if prefer_cuda and torch.cuda.is_available():
+        attempts.append(("cuda", _cuda_dtype(torch)))
+    attempts.append(("cpu", torch.float32))
+    label = _transcribe_label(repo)
+    last_error: Exception | None = None
+    with _cohere_lock:
+        for device, dtype in attempts:
+            key = (repo, device, str(dtype))
+            if _cohere_loaded.get("key") == key:
+                _emit(on_progress, f"使用已載入的 {label}（{device}）。")
+                return _cohere_loaded["model"], _cohere_loaded["processor"], device
+            _emit(on_progress, f"載入 {label}（{device}）。第一次使用會下載模型，請稍候...")
+            try:
+                _release_cohere()
+                processor = AutoProcessor.from_pretrained(repo)
+                model = _load_pretrained(AutoModelForSpeechSeq2Seq, repo, dtype)
+                model = model.to(device)
+                model.eval()
+                model.requires_grad_(False)
+                _cohere_loaded["key"] = key
+                _cohere_loaded["model"] = model
+                _cohere_loaded["processor"] = processor
+                return model, processor, device
+            except Exception as exc:
+                last_error = exc
+                _release_cohere()
+                if device == "cuda":
+                    _emit(on_progress, f"顯示卡載入失敗，改用 CPU（{exc}）")
+                    continue
+                break
+    raise RuntimeError(f"無法載入 Transcribe 2：{last_error}")
+
+
+def _wav_duration(path: Path) -> float:
+    import wave
+
+    with wave.open(str(path), "rb") as handle:
+        if handle.getnchannels() != 1 or handle.getsampwidth() != 2 or handle.getframerate() != 16000:
+            raise RuntimeError("轉檔後的 WAV 不是 16 kHz、16-bit 單聲道。")
+        frames = handle.getnframes()
+    if frames <= 0:
+        raise RuntimeError("轉檔後的 WAV 沒有聲音。")
+    return frames / 16000.0
+
+
+def _read_wav_slice(path: Path, start: float, end: float):
+    import numpy as np
+    import wave
+
+    with wave.open(str(path), "rb") as handle:
+        rate = handle.getframerate() or 16000
+        total = handle.getnframes()
+        start_frame = min(total, max(0, int(start * rate)))
+        end_frame = min(total, max(start_frame, int(end * rate)))
+        handle.setpos(start_frame)
+        raw = handle.readframes(end_frame - start_frame)
+    if len(raw) < 2:
+        return np.zeros(0, dtype=np.float32)
+    if len(raw) % 2:
+        raw = raw[:-1]
+    data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    return np.ascontiguousarray(data)
+
+
+def _quietest_time(path: Path, start: float, end: float) -> float:
+    import numpy as np
+
+    samples = _read_wav_slice(path, start, end)
+    if samples.size < 16:
+        return end
+    hop = 320
+    usable = (samples.size // hop) * hop
+    if usable <= 0:
+        return end
+    frames = samples[:usable].reshape(-1, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    return start + (int(np.argmin(rms)) * hop) / 16000.0
+
+
+def _render_transcribe_wav(src: Path, dest: Path, on_progress, stop_event) -> None:
+    _emit(on_progress, "正在轉成 16 kHz 單聲道，供 Transcribe 2 使用...")
+    _check_stop(stop_event)
+    log_path = dest.with_suffix(".ffmpeg.log")
+    cmd = [
+        ffmpeg_exe(),
+        "-y",
+        "-i",
+        str(src),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        str(dest),
+    ]
+    try:
+        _run_ffmpeg(cmd, stop_event, log_path)
+    except JobStopped:
+        dest.unlink(missing_ok=True)
+        raise
+    if not dest.exists() or dest.stat().st_size == 0:
+        raise RuntimeError("無法把聲音轉成 WAV。")
+
+
+def _fallback_cue(texts: list[str], start: float, end: float, language: str | None) -> list[Cue]:
+    sample = "".join(texts)
+    text = _join_tokens([part.strip() for part in texts if part and part.strip()], _use_cjk_join(language, sample))
+    if not text or _is_only_punct(text):
+        return []
+    if end <= start:
+        end = start + 0.2
+    return [Cue(start, end, text)]
+
+
+def _generate_cohere(model, inputs):
+    import torch
+
+    moved = inputs.to(model.device, dtype=model.dtype)
+    try:
+        with torch.inference_mode():
+            outputs = model.generate(**moved, return_alignment_logits=True)
+    except TypeError as exc:
+        if "audio_chunk_index" not in str(exc):
+            raise
+        payload = {key: moved[key] for key in moved.keys() if key != "audio_chunk_index"}
+        with torch.inference_mode():
+            outputs = model.generate(**payload, return_alignment_logits=True)
+    return outputs, moved
+
+
+def _cues_for_slice(processor, outputs, moved, language: str | None, start: float, end: float) -> list[Cue]:
+    sequences = outputs.sequences if hasattr(outputs, "sequences") else outputs
+    texts = _as_text_list(processor.decode(sequences, skip_special_tokens=True))
+    alignment = getattr(outputs, "alignment_logits", None)
+    if alignment is None:
+        return _fallback_cue(texts, start, end, language)
+    try:
+        timestamps = processor.align_word_timestamps(
+            texts,
+            alignment,
+            _batch_get(moved, "attention_mask"),
+            language=language,
+            audio_chunk_index=_batch_get(moved, "audio_chunk_index"),
+        )
+    except Exception:
+        return _fallback_cue(texts, start, end, language)
+    results = _as_dicts(timestamps)
+    if len(results) != 1:
+        return _fallback_cue(texts, start, end, language)
+    words = _ordered_words(results[0])
+    cues = _cues_from_words(words, start, language) if words else []
+    if cues:
+        return cues
+    transcript = str(results[0].get("text") or "").strip()
+    return _fallback_cue([transcript] if transcript else texts, start, end, language)
+
+
+def _append_cues(cues: list[Cue], new_cues: list[Cue], limit: float) -> None:
+    for cue in new_cues:
+        text = cue.text.strip()
+        if not text:
+            continue
+        cue.text = text
+        if cues and cue.start < cues[-1].end:
+            cue.start = cues[-1].end
+        if cue.start < 0:
+            cue.start = 0.0
+        if limit > 0 and cue.end > limit:
+            cue.end = limit
+        if cue.end <= cue.start:
+            cue.end = cue.start + 0.2
+        cues.append(cue)
+
+
+def transcribe_cohere_file(
+    audio_path: Path,
+    srt_path: Path,
+    language: str,
+    model_size: str,
+    transcript_mode: str,
+    on_progress,
+    stop_event: threading.Event | None = None,
+) -> Path:
+    import numpy as np
+
+    audio_path = Path(audio_path)
+    srt_path = Path(srt_path)
+    if not audio_path.exists():
+        raise RuntimeError(f"找不到聲音檔：{audio_path}")
+    repo = transcribe_repo(model_size)
+    if repo is None:
+        raise RuntimeError(f"無法辨識這個 Transcribe 模型：{model_size}")
+    mode = "clean" if transcript_mode == "clean" else "verbatim"
+    spoken = _cohere_language(language, on_progress)
+    if mode == "clean":
+        _emit(on_progress, "逐字稿會去掉口語贅詞。")
+    else:
+        _emit(on_progress, "逐字稿會保留口語，包含贅詞。")
+
+    wav_path = srt_path.with_name(srt_path.stem + ".16k.tmp.wav")
+    cues: list[Cue] = []
+    try:
+        _render_transcribe_wav(audio_path, wav_path, on_progress, stop_event)
+        duration = _wav_duration(wav_path)
+        _emit(on_progress, f"聲音長度約 {duration / 60:.1f} 分鐘。長影片會分段辨識。")
+        model, processor, device = _load_cohere(repo, on_progress)
+        _check_stop(stop_event)
+        _emit(on_progress, "開始辨識。長影片會很久，畫面會跟著目前時間更新。")
+        pos = 0.0
+        last_minute = -1
+        steps = 0
+        while duration - pos > 0.05:
+            _check_stop(stop_event)
+            end = _slice_end(pos, duration, lambda start, stop: _quietest_time(wav_path, start, stop))
+            if end <= pos:
+                break
+            steps += 1
+            if steps > 100000:
+                raise RuntimeError("聲音切片沒有前進。")
+            minute = int(pos // 60)
+            _emit(
+                on_progress,
+                f"辨識 {format_ts(pos)[:8]} / {format_ts(duration)[:8]}",
+                minute != last_minute,
+            )
+            last_minute = minute
+            samples = _read_wav_slice(wav_path, pos, end)
+            if samples.size == 0 or float(np.max(np.abs(samples))) < 0.01:
+                pos = end
+                continue
+            retried = False
+            while True:
+                _check_stop(stop_event)
+                try:
+                    inputs = processor.apply_transcription_request(
+                        samples,
+                        language=spoken,
+                        transcript_mode=mode,
+                    )
+                    outputs, moved = _generate_cohere(model, inputs)
+                    new_cues = _cues_for_slice(processor, outputs, moved, spoken, pos, end)
+                    del inputs, outputs, moved
+                    break
+                except RuntimeError as exc:
+                    if retried or device != "cuda" or not _is_oom(exc):
+                        if _is_oom(exc):
+                            raise RuntimeError(
+                                "記憶體不足。可改選 Transcribe 2 Nano，或關閉其他占用記憶體的程式。"
+                            ) from exc
+                        raise
+                    retried = True
+                    _emit(on_progress, "顯示卡記憶體不足，這段改用 CPU 繼續。")
+                    inputs = outputs = moved = model = processor = None
+                    model, processor, device = _load_cohere(repo, on_progress, prefer_cuda=False)
+            _append_cues(cues, new_cues, end)
+            for cue in new_cues:
+                _emit(on_progress, f"{format_ts(cue.end)}  {cue.text}", False)
+            if cues and (len(cues) == 1 or len(cues) % 20 == 0):
+                write_srt(srt_path, cues)
+                _emit(on_progress, f"已寫入 {len(cues)} 句到 {srt_path.name}")
+            pos = end
+    except JobStopped:
+        raise JobStopped("已停止", srt_path if cues else None) from None
+    finally:
+        wav_path.unlink(missing_ok=True)
+        if cues:
+            write_srt(srt_path, cues)
+    if not cues:
+        raise RuntimeError("沒有辨識到任何文字。")
+    _emit(on_progress, f"字幕完成：{srt_path}")
+    return srt_path
+
+
 def output_dir_for_local(base_dir: Path, media: Path) -> Path:
     base = Path(base_dir).resolve()
     media = Path(media).resolve()
@@ -1031,10 +2460,12 @@ def transcribe_source(
     stop_event: threading.Event | None = None,
     *,
     skip_env_check: bool = False,
+    transcript_mode: str = "verbatim",
+    force_cpu: bool = False,
 ) -> Path:
     if not skip_env_check:
         _emit(on_progress, "正在檢查語音辨識環境...")
-        ready = check_whisper_environment()
+        ready = check_speech_environment(model_size)
         for line in ready.lines:
             _emit(on_progress, line)
         if not ready.ok:
@@ -1075,7 +2506,30 @@ def transcribe_source(
             _emit(on_progress, f"字幕已存在，略過：{srt_path}")
             return srt_path
 
-    return transcribe_file(audio, srt_path, language, model_size, initial_prompt, on_progress, stop_event)
+    if is_cohere_transcribe(model_size):
+        if initial_prompt.strip():
+            _emit(on_progress, "Transcribe 2 不使用提示語，已略過。")
+        return transcribe_cohere_file(
+            audio,
+            srt_path,
+            language,
+            model_size,
+            "clean" if transcript_mode == "clean" else "verbatim",
+            on_progress,
+            stop_event,
+        )
+    if transcript_mode == "clean":
+        _emit(on_progress, "去除口語贅詞只適用 Transcribe 2，這次仍用 Whisper。")
+    return transcribe_file(
+        audio,
+        srt_path,
+        language,
+        model_size,
+        initial_prompt,
+        on_progress,
+        stop_event,
+        force_cpu=force_cpu,
+    )
 
 
 def _flatten(text: str) -> str:
@@ -1257,11 +2711,17 @@ _AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma"}
 _COPYABLE_AUDIO = {".mp3", ".m4a", ".aac"}
 
 
+_BURNED_PREFIX = "【中日字幕】"
+_BURNED_SUFFIX = "(中文字幕)"
+
+
 def mux_output_stem(media: Path) -> str:
     stem = Path(media).stem
-    if not stem.endswith("(中文字幕)"):
-        stem += "(中文字幕)"
-    return stem
+    if stem.endswith(_BURNED_SUFFIX):
+        stem = stem[: -len(_BURNED_SUFFIX)].rstrip()
+    if stem.startswith(_BURNED_PREFIX):
+        return stem
+    return f"{_BURNED_PREFIX}{stem}"
 
 
 def _probe_duration(path: Path) -> float | None:

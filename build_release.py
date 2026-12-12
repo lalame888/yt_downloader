@@ -58,6 +58,8 @@ def main() -> None:
             "--add-data",
             f"{(ROOT / 'requirements-gpu.txt').resolve()};.",
             "--add-data",
+            f"{(ROOT / 'requirements-transcribe.txt').resolve()};.",
+            "--add-data",
             f"{(ROOT / 'README.md').resolve()};.",
             str(ROOT / "yt_downloader.py"),
         ]

@@ -8,6 +8,8 @@ release/
 release.zip
 
 downloads/
+cookies.txt
+browser_profile/
 *.ffmpeg.log
 *.part.mp4
 *.part.mkv
