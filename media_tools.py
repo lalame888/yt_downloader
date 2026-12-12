@@ -695,7 +695,12 @@ def _chromium_cookie_file(key: str, site: str = SITE_YOUTUBE) -> Path:
     return path
 
 
-def _reraise_download(exc: Exception, site: str = SITE_OTHER, login: str = "none") -> None:
+def _reraise_download(
+    exc: Exception,
+    site: str = SITE_OTHER,
+    login: str = "none",
+    cookie_invalid: bool = False,
+) -> None:
     if is_stopped(exc):
         raise
     msg = str(exc)
@@ -743,7 +748,76 @@ def _reraise_download(exc: Exception, site: str = SITE_OTHER, login: str = "none
             raise RuntimeError(
                 "TwitCasting 拒絕存取（401/403）。請確認登入憑證有效且該帳號有觀看權限，或點「管理登入憑證」重新同步。"
             ) from exc
+    if site == SITE_YOUTUBE:
+        if (
+            cookie_invalid
+            or "members-only" in lowered
+            or "join this channel" in lowered
+            or "channel's members" in lowered
+            or "members on level" in lowered
+            or "sign in to confirm" in lowered
+            or "private video" in lowered
+            or "cookies are no longer valid" in lowered
+        ):
+            login_key = match_login(login)
+            has_saved = False
+            if login_key == "saved":
+                from auth_sync import saved_cookie_path
+
+                has_saved = saved_cookie_path(SITE_YOUTUBE) is not None
+            if login_key == "none" or (login_key == "saved" and not has_saved):
+                raise RuntimeError(
+                    "這是 YouTube 會員限定或需要登入的影片。"
+                    "請點「管理登入憑證」同步已加入該頻道會員的瀏覽器 YouTube 登入狀態。"
+                ) from exc
+            raise RuntimeError(
+                "無法存取這部 YouTube 會員限定／需登入影片。\n"
+                "可能原因：已存的 YouTube 憑證已被瀏覽器自動輪換失效（或是舊版擴充同步缺少完整 Cookie），"
+                "或該帳號沒有對應的頻道會員等級權限。\n"
+                "請點「管理登入憑證」→ 確認擴充已更新為最新版 → 回到瀏覽器按一次「同步 YouTube」，同步完後立刻按「開始下載」。"
+            ) from exc
     raise
+
+
+class _YdlLogger:
+    """靜音接收 yt-dlp 訊息，只攔截關鍵登入失效警告回報給介面。"""
+
+    def __init__(self, on_progress=None, site: str = SITE_OTHER):
+        self.on_progress = on_progress
+        self.site = site
+        self.cookie_invalid = False
+
+    def debug(self, msg: str) -> None:
+        return
+
+    def info(self, msg: str) -> None:
+        return
+
+    def warning(self, msg: str) -> None:
+        lowered = (msg or "").lower()
+        if "cookies are no longer valid" in lowered and not self.cookie_invalid:
+            self.cookie_invalid = True
+            if self.on_progress is not None and self.site == SITE_YOUTUBE:
+                _emit(
+                    self.on_progress,
+                    "提示：已存的 YouTube 憑證已被瀏覽器自動輪換失效；若要下載會員限定影片，請點「管理登入憑證」重新同步一次 YouTube。",
+                )
+
+    def error(self, msg: str) -> None:
+        return
+
+
+def _apply_js_runtime(opts: dict, site: str) -> None:
+    if site == SITE_TWITCASTING:
+        return
+    runtimes: dict[str, dict[str, str]] = {}
+    for name, binary in (("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs")):
+        found = shutil.which(binary)
+        if found:
+            runtimes[name] = {"path": found}
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+        opts["remote_components"] = {"ejs:github"}
 
 
 def _use_login(opts: dict, login: str, cookie_file: str | None, url: str = "") -> Path | None:
@@ -784,21 +858,39 @@ def _use_login(opts: dict, login: str, cookie_file: str | None, url: str = "") -
     return None
 
 
-def probe_video(url: str, login: str = "none", cookie_file: str | None = None) -> VideoInfo:
+def probe_video(
+    url: str,
+    login: str = "none",
+    cookie_file: str | None = None,
+    on_progress=None,
+) -> VideoInfo:
     import yt_dlp
 
     site = detect_source_site(url)
     if site == SITE_TWITCASTING:
         _validate_twitcasting_url(url)
 
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
+    ydl_logger = _YdlLogger(on_progress, site=site)
+    opts = {
+        "quiet": True,
+        "no_warnings": False,
+        "logger": ydl_logger,
+        "ffmpeg_location": ffmpeg_exe(),
+        "noplaylist": True,
+        "socket_timeout": 30,
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+    }
+    if site != SITE_TWITCASTING:
+        opts["playlist_items"] = "1"
+    _apply_js_runtime(opts, site)
     cookie_tmp = _use_login(opts, login, cookie_file, url=url)
     try:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:
-            _reraise_download(exc, site=site, login=login)
+            _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
         if not isinstance(info, dict):
             raise RuntimeError("無法取得影片資訊。")
         is_multi_video = False
@@ -888,13 +980,24 @@ def match_video_quality(text: str) -> str:
 def _mp4_format(quality: str) -> str:
     height = {"1080": 1080, "720": 720, "480": 480}.get(quality)
     if not height:
-        return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+        return (
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo+bestaudio/"
+            "best[ext=mp4]/"
+            "best/"
+            "bestvideo*+bestaudio/"
+            "best*"
+        )
     cap = f"[height<={height}]"
     return (
         f"bestvideo[ext=mp4]{cap}+bestaudio[ext=m4a]/"
         f"bestvideo{cap}+bestaudio/"
         f"best[ext=mp4]{cap}/"
-        f"best{cap}/best"
+        f"best{cap}/"
+        f"bestvideo+bestaudio/"
+        f"best/"
+        f"bestvideo*+bestaudio/"
+        f"best*"
     )
 
 
@@ -961,6 +1064,7 @@ def _download_one(
         elif status == "finished":
             _emit(on_progress, f"{kind} 串流下載完成，正在處理檔案...")
 
+    ydl_logger = _YdlLogger(on_progress, site=site)
     opts = {
         "outtmpl": str(folder / f"{title}.%(ext)s"),
         "ffmpeg_location": ffmpeg_exe(),
@@ -969,10 +1073,13 @@ def _download_one(
         "overwrites": True,
         "retries": 10,
         "fragment_retries": 10,
+        "socket_timeout": 30,
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
+        "logger": ydl_logger,
         "progress_hooks": [hook],
     }
+    _apply_js_runtime(opts, site)
     if site == SITE_TWITCASTING:
         # TwitCasting fMP4 HLS 串流中途常有新的 #EXT-X-MAP，需交給 ffmpeg 處理
         opts["hls_prefer_native"] = False
@@ -986,7 +1093,7 @@ def _download_one(
         ext = ".mp4"
         label = dict(VIDEO_QUALITY_CHOICES)[quality]
     else:
-        opts["format"] = "bestaudio/best"
+        opts["format"] = "bestaudio/best/bestaudio*"
         opts["postprocessors"] = [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
             metadata,
@@ -1006,7 +1113,23 @@ def _download_one(
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
         except Exception as exc:
-            _reraise_download(exc, site=site, login=login)
+            if (
+                site == SITE_YOUTUBE
+                and not is_stopped(exc)
+                and "requested format is not available" in str(exc).lower()
+            ):
+                _emit(on_progress, "預設來源找不到可用格式，改用備用 YouTube 串流來源重試...")
+                retry_opts = dict(opts)
+                retry_opts["extractor_args"] = {
+                    "youtube": {"player_client": ["web_safari", "tv", "tv_downgraded", "mweb", "web"]},
+                }
+                try:
+                    with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                        ydl.download([url])
+                except Exception as retry_exc:
+                    _reraise_download(retry_exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
+            else:
+                _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
 
         found = folder / f"{title}{ext}"
         if not found.exists():
@@ -1141,6 +1264,7 @@ def _download_multi(
         elif status == "finished":
             _emit(on_progress, f"{kind} 分段下載完成{part_tag}")
 
+    ydl_logger = _YdlLogger(on_progress, site=site)
     opts = {
         "outtmpl": str(parts_dir / "part_%(autonumber)03d.%(ext)s"),
         "ffmpeg_location": ffmpeg_exe(),
@@ -1149,10 +1273,13 @@ def _download_multi(
         "overwrites": True,
         "retries": 10,
         "fragment_retries": 10,
+        "socket_timeout": 30,
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
+        "logger": ydl_logger,
         "progress_hooks": [hook],
     }
+    _apply_js_runtime(opts, site)
     if site == SITE_TWITCASTING:
         opts["hls_prefer_native"] = False
     cookie_tmp = _use_login(opts, login, cookie_file, url=url)
@@ -1177,7 +1304,7 @@ def _download_multi(
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
         except Exception as exc:
-            _reraise_download(exc, site=site, login=login)
+            _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
 
         parts = sorted(
             path
@@ -1355,7 +1482,7 @@ def download_media(
         _emit(on_progress, f"使用 {login_label(login)} 的 {target_site_label} 登入狀態。")
     if not title:
         _emit(on_progress, "正在讀取影片標題...")
-        probed = probe_video(url, login, cookie_file)
+        probed = probe_video(url, login, cookie_file, on_progress=on_progress)
         title = probed.title
         page_url = probed.url
         is_multi_video = probed.is_multi_video
