@@ -25,7 +25,8 @@ def _version_tuple(version: str) -> tuple[int, int, int, int]:
 def _write_version_file(version: str) -> Path:
     ver = _version_tuple(version)
     VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-    content = f"""VSVersionInfo(
+    content = f"""# UTF-8
+VSVersionInfo(
   ffi=FixedFileInfo(
     filevers={ver},
     prodvers={ver},
@@ -64,6 +65,9 @@ def _run(cmd: list[str]) -> None:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     _run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "pyinstaller"])
     version_file = _write_version_file(APP_VERSION)
     if DIST.exists():

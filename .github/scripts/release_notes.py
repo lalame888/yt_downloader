@@ -74,6 +74,10 @@ def check_consistency(expected_version: str | None = None) -> str:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="驗證版本號並從 CHANGELOG.md 產生 Release 說明文。")
     parser.add_argument("--version", help="目標版本號（可帶 v 或 release/v 前綴，預設使用 APP_VERSION）。")
     parser.add_argument("--check", action="store_true", help="驗證 APP_VERSION 與 CHANGELOG.md 是否一致。")

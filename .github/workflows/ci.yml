@@ -3,12 +3,11 @@ name: CI
 on:
   push:
     branches:
-      - master
-      - "feature/**"
       - "release/**"
-  pull_request:
-    branches:
-      - master
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 
 jobs:
   verify:
@@ -25,21 +24,20 @@ jobs:
       - name: Compile-check Python files
         shell: pwsh
         run: |
-          python -m py_compile media_tools.py yt_downloader.py build_release.py .github/scripts/release_notes.py
+          python -m py_compile media_tools.py yt_downloader.py auth_sync.py updater.py build_release.py .github/scripts/release_notes.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify version metadata and CHANGELOG
         shell: pwsh
         run: |
           $branch = "${{ github.ref_name }}"
-          if ($branch -match '^release/v(.+)$') {
-            $expected = $Matches[1]
-            Write-Host "檢測到發版分支 $branch，驗證版本號 v$expected"
-            python .github/scripts/release_notes.py --check --version $expected --output build/release_notes_preview.md
-          } else {
-            python .github/scripts/release_notes.py --check --output build/release_notes_preview.md
-          }
+          $releaseName = $branch -replace '^release/', ''
+          Write-Host "檢測到發版分支 $branch，驗證 Release：$releaseName"
+          python .github/scripts/release_notes.py --check --version $releaseName --output build/release_notes_preview.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify PyInstaller version info generation
         shell: pwsh
         run: |
           python -c "import media_tools, build_release; p = build_release._write_version_file(media_tools.APP_VERSION); print('Generated:', p); assert p.is_file()"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

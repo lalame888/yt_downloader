@@ -3,16 +3,20 @@ name: Release
 on:
   push:
     branches:
-      - "release/v*"
+      - "release/**"
   workflow_dispatch:
     inputs:
-      version:
-        description: "要發版的版本號（例如 1.0.2 或 v1.0.2；留空則使用目前分支或 APP_VERSION）"
+      release_name:
+        description: "Release 名稱（例如 v1.0.2；留空則使用目前分支 / 後面的名稱或 v{APP_VERSION}）"
         required: false
         default: ""
 
 permissions:
   contents: write
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 
 concurrency:
   group: release-${{ github.ref }}
@@ -34,29 +38,36 @@ jobs:
           cache: "pip"
           cache-dependency-path: "requirements.txt"
 
-      - name: Resolve version and generate release notes
+      - name: Resolve release name and generate release notes
         id: meta
         shell: pwsh
         run: |
-          $raw = "${{ inputs.version }}"
-          if (-not $raw) {
+          $releaseName = "${{ inputs.release_name }}".Trim()
+          if (-not $releaseName) {
             $refName = "${{ github.ref_name }}"
-            if ($refName -match '^release/v(.+)$') {
-              $raw = $Matches[1]
+            if ($refName -like "release/*") {
+              $releaseName = $refName.Substring("release/".Length)
             } else {
-              $raw = (python -c "import media_tools; print(media_tools.APP_VERSION)").Trim()
+              $appVer = (python -c "import media_tools; print(media_tools.APP_VERSION)").Trim()
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $releaseName = "v$appVer"
             }
           }
-          $version = $raw.TrimStart('v', 'V')
-          $tag = "v$version"
-          $zipName = "yt_downloader-$tag.zip"
+          if (-not $releaseName) {
+            Write-Error "無法解析 Release 名稱。"
+            exit 1
+          }
 
-          python .github/scripts/release_notes.py --check --version $version --output build/release_notes.md
+          $safeFileName = $releaseName -replace '[^0-9A-Za-z._-]', '-'
+          $zipName = "yt_downloader-$safeFileName.zip"
 
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          python .github/scripts/release_notes.py --check --version $releaseName --output build/release_notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "release_name=$releaseName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$releaseName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "將打包並發布：$tag（$zipName）"
+          Write-Host "將打包並發布 Release：$releaseName（$zipName）"
 
       - name: Install dependencies
         shell: pwsh
@@ -82,6 +93,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
+          $releaseName = "${{ steps.meta.outputs.release_name }}"
           $tag = "${{ steps.meta.outputs.tag }}"
           $zipPath = "release/${{ steps.meta.outputs.zip_name }}"
           $notesPath = "build/release_notes.md"
@@ -98,10 +110,10 @@ jobs:
           $ErrorActionPreference = $prevEAP
 
           if ($exists) {
-            Write-Host "Release $tag 已存在，更新說明文與打包檔..."
-            gh release edit $tag --title $tag --notes-file $notesPath
+            Write-Host "Release $releaseName 已存在，更新說明文與打包檔..."
+            gh release edit $tag --title $releaseName --notes-file $notesPath
             gh release upload $tag $zipPath --clobber
           } else {
-            Write-Host "建立新 Release $tag..."
-            gh release create $tag $zipPath --title $tag --notes-file $notesPath
+            Write-Host "建立新 Release $releaseName..."
+            gh release create $tag $zipPath --title $releaseName --notes-file $notesPath
           }

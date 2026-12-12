@@ -145,8 +145,10 @@ python build_release.py
 
 ### GitHub Actions
 
-- **CI（`.github/workflows/ci.yml`）**：推送至 `master`、`feature/**`、`release/**` 或建立 Pull Request 時，自動執行 Python 語法檢查、驗證 `media_tools.APP_VERSION` 與 `CHANGELOG.md` 一致，並測試版本資訊檔產生。
-- **Release（`.github/workflows/release.yml`）**：推送 `release/v版本號` 分支（例如 `release/v1.0.2`）時自動執行：
-  1. 驗證分支版本號、`media_tools.APP_VERSION` 與 `CHANGELOG.md` 一致。
-  2. 透過 `build_release.py` 打包 Windows 執行檔並壓縮為 `yt_downloader-v版本號.zip`。
+僅在推送 `release/` 開頭的分支時觸發：
+
+- **CI（`.github/workflows/ci.yml`）**：推送至 `release/**` 分支時，自動執行 Python 語法檢查、驗證 `media_tools.APP_VERSION` 與 `CHANGELOG.md` 一致，並測試版本資訊檔產生。
+- **Release（`.github/workflows/release.yml`）**：推送 `release/<名稱>` 分支（例如 `release/v1.0.2`）時，直接以 `/` 後面的內容作為 Release 名稱與 Git tag，並自動執行：
+  1. 驗證版本號、`media_tools.APP_VERSION` 與 `CHANGELOG.md` 一致。
+  2. 透過 `build_release.py` 打包 Windows 執行檔並壓縮為 `yt_downloader-<名稱>.zip`。
   3. 擷取 `CHANGELOG.md` 對應版本區段作為說明文，自動建立或更新 Git tag 與 GitHub Release。
