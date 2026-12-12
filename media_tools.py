@@ -3296,16 +3296,187 @@ _COPYABLE_AUDIO = {".mp3", ".m4a", ".aac"}
 
 
 _BURNED_PREFIX = "【中日字幕】"
+_BURNED_PREFIX_RE = re.compile(r"^【[^】]{1,8}字幕】")
 _BURNED_SUFFIX = "(中文字幕)"
 
+_SUBTITLE_LANG_META = {
+    "zh": ("中", "中文"),
+    "ja": ("日", "日文"),
+    "en": ("英", "英文"),
+    "ko": ("韓", "韓文"),
+    "es": ("西", "西班牙文"),
+    "fr": ("法", "法文"),
+    "de": ("德", "德文"),
+    "th": ("泰", "泰文"),
+    "vi": ("越", "越南文"),
+    "id": ("印", "印尼文"),
+    "pt": ("葡", "葡萄牙文"),
+    "ru": ("俄", "俄文"),
+}
+_LATIN_STOPWORDS = {
+    "en": {"the", "and", "is", "to", "of", "in", "that", "it", "you", "for", "this", "are", "with", "have", "not", "but", "what", "just"},
+    "es": {"que", "los", "las", "una", "por", "con", "para", "pero", "como", "muy", "eso", "esta", "estoy", "hola", "gracias"},
+    "fr": {"les", "des", "est", "une", "pas", "pour", "dans", "mais", "avec", "vous", "nous", "cest", "tout", "bien"},
+    "de": {"der", "die", "das", "und", "ist", "nicht", "ich", "ein", "eine", "mit", "auf", "auch", "aber", "wir"},
+    "pt": {"não", "nao", "uma", "com", "para", "por", "isso", "mas", "como", "você", "voce", "muito", "está", "esta"},
+    "id": {"yang", "dan", "ini", "itu", "tidak", "saya", "aku", "dengan", "untuk", "ada", "bisa", "dari", "juga"},
+}
+_SUB_TAG_RE = re.compile(r"<[^>]+>|\{[^}]+\}")
+_VI_CHARS = set("ăâđêôơưĂÂĐÊÔƠƯ")
 
-def mux_output_stem(media: Path) -> str:
+
+def _detect_text_language(text: str) -> str | None:
+    cleaned = _SUB_TAG_RE.sub(" ", text or "")
+    kana = hangul = cjk = thai = cyrillic = vi_cnt = latin = 0
+    for ch in cleaned:
+        code = ord(ch)
+        if 0x3040 <= code <= 0x30FF or 0xFF66 <= code <= 0xFF9F:
+            kana += 1
+        elif 0xAC00 <= code <= 0xD7AF or 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F:
+            hangul += 1
+        elif 0x4E00 <= code <= 0x9FFF:
+            cjk += 1
+        elif 0x0E00 <= code <= 0x0E7F:
+            thai += 1
+        elif 0x0400 <= code <= 0x04FF:
+            cyrillic += 1
+        elif ch in _VI_CHARS or 0x1EA0 <= code <= 0x1EF9:
+            vi_cnt += 1
+            latin += 1
+        elif ("A" <= ch <= "Z") or ("a" <= ch <= "z") or (0x00C0 <= code <= 0x024F):
+            latin += 1
+
+    total = kana + hangul + cjk + thai + cyrillic + latin
+    if total == 0:
+        return None
+    if hangul >= 3 and hangul / total >= 0.15:
+        return "ko"
+    if thai >= 3 and thai / total >= 0.15:
+        return "th"
+    if cyrillic >= 3 and cyrillic / total >= 0.15:
+        return "ru"
+    if (kana + cjk) / total >= 0.25:
+        if kana >= 3 and kana / max(kana + cjk, 1) >= 0.12:
+            return "ja"
+        return "zh"
+    if latin / total >= 0.35:
+        if vi_cnt >= 3 and vi_cnt / max(latin, 1) >= 0.04:
+            return "vi"
+        words = re.findall(r"[a-zA-ZÀ-ÿ]+", cleaned.lower())
+        if words:
+            scores = {
+                lang: sum(1 for w in words if w in stop)
+                for lang, stop in _LATIN_STOPWORDS.items()
+            }
+            best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
+            if best_score >= 2:
+                return best_lang
+        return "en"
+    if kana >= 2:
+        return "ja"
+    if cjk >= 2:
+        return "zh"
+    return None
+
+
+def _normalize_lang_tag(code: str) -> str | None:
+    key = (code or "").strip().lower().split("-", 1)[0]
+    return key if key in _SUBTITLE_LANG_META else None
+
+
+def detect_subtitle_languages(subtitle: Path | str | None) -> tuple[str | None, str | None]:
+    """回傳 (原文語言代碼, 譯文語言代碼)。單語字幕時原文為 None、譯文為該語言代碼。"""
+    if not subtitle:
+        return None, None
+    path = Path(subtitle)
+    if not path.is_file():
+        return None, None
+
+    try:
+        cues = parse_srt(path)
+    except Exception:
+        cues = []
+
+    blocks: list[list[str]] = []
+    if cues:
+        for cue in cues[:150]:
+            lines = [
+                _SUB_TAG_RE.sub("", line).strip()
+                for line in cue.text.splitlines()
+                if _SUB_TAG_RE.sub("", line).strip()
+            ]
+            if lines:
+                blocks.append(lines)
+    else:
+        try:
+            raw = read_text(path)
+        except Exception:
+            raw = ""
+        for chunk in re.split(r"\r?\n\s*\r?\n", raw.strip())[:150]:
+            lines = [
+                _SUB_TAG_RE.sub("", line).strip()
+                for line in chunk.splitlines()
+                if _SUB_TAG_RE.sub("", line).strip()
+            ]
+            if lines:
+                blocks.append(lines)
+
+    if blocks:
+        multi = [b for b in blocks if len(b) >= 2]
+        min_multi = 1 if len(blocks) == 1 else 2
+        if len(multi) >= min_multi and (len(multi) / len(blocks)) >= 0.3:
+            top_lang = _detect_text_language("\n".join(b[0] for b in multi))
+            bottom_lang = _detect_text_language("\n".join(b[-1] for b in multi))
+            if top_lang and bottom_lang:
+                if top_lang == bottom_lang:
+                    return None, bottom_lang
+                return top_lang, bottom_lang
+            if bottom_lang or top_lang:
+                return None, bottom_lang or top_lang
+        single_lang = _detect_text_language("\n".join(" ".join(b) for b in blocks))
+        if single_lang:
+            return None, single_lang
+
+    # 內文無法判斷時，再參考檔名後綴（例如 .ja+zh-TW.srt 或 .zh-TW.srt）
+    suffix_match = _GENERATED_SUFFIX.search(path.stem)
+    if suffix_match:
+        tag = suffix_match.group(0).lstrip(".")
+        if "+" in tag:
+            src_raw, dst_raw = tag.split("+", 1)
+            src = _normalize_lang_tag(src_raw)
+            dst = _normalize_lang_tag(dst_raw)
+            if src and dst and src != dst:
+                return src, dst
+            if dst or src:
+                return None, dst or src
+        else:
+            only = _normalize_lang_tag(tag)
+            if only:
+                return None, only
+    return None, None
+
+
+def subtitle_prefix_info(subtitle: Path | str | None) -> tuple[str, str]:
+    """回傳 (檔名前綴, 說明文字)。雙語時結果語言在前、原文語言在後（例：日→中 => 【中日字幕】）。"""
+    src, dst = detect_subtitle_languages(subtitle)
+    if src and dst and src != dst:
+        src_short, src_full = _SUBTITLE_LANG_META[src]
+        dst_short, dst_full = _SUBTITLE_LANG_META[dst]
+        return f"【{dst_short}{src_short}字幕】", f"{src_full} → {dst_full}"
+    if dst:
+        _short, dst_full = _SUBTITLE_LANG_META[dst]
+        return f"【{dst_full}字幕】", f"純{dst_full}"
+    return _BURNED_PREFIX, ""
+
+
+def mux_output_stem(media: Path, subtitle: Path | str | None = None) -> str:
     stem = Path(media).stem
     if stem.endswith(_BURNED_SUFFIX):
         stem = stem[: -len(_BURNED_SUFFIX)].rstrip()
-    if stem.startswith(_BURNED_PREFIX):
-        return stem
-    return f"{_BURNED_PREFIX}{stem}"
+    prefix, _desc = subtitle_prefix_info(subtitle)
+    if _BURNED_PREFIX_RE.match(stem):
+        stem = _BURNED_PREFIX_RE.sub("", stem, count=1).lstrip()
+    return f"{prefix}{stem}"
 
 
 def _probe_duration(path: Path) -> float | None:
@@ -3682,7 +3853,10 @@ def mux_subtitle(
     if suffix not in _VIDEO_EXTS and suffix not in _AUDIO_EXTS:
         raise RuntimeError("請選 MP4、MKV、WEBM，或 MP3 這類聲音檔。")
 
-    dest = media.with_name(mux_output_stem(media) + ".mp4")
+    prefix, lang_desc = subtitle_prefix_info(subtitle)
+    if lang_desc:
+        _emit(on_progress, f"偵測字幕語言：{lang_desc}，檔名前綴使用 {prefix}")
+    dest = media.with_name(mux_output_stem(media, subtitle) + ".mp4")
     work = dest.with_name(dest.stem + ".part.mp4")
     srt_path = dest.with_name(dest.stem + ".tmp.srt")
     log_path = dest.with_name(dest.stem + ".ffmpeg.log")

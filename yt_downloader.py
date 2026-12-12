@@ -47,6 +47,7 @@ from media_tools import (
     mux_output_stem,
     mux_subtitle,
     open_folder,
+    subtitle_prefix_info,
     transcribe_source,
     translate_subtitle,
 )
@@ -82,24 +83,195 @@ def enable_dpi() -> None:
             pass
 
 
+_SOURCE_PROMPT_PROFILES = {
+    "ja": {
+        "name": "日文",
+        "srt_desc": "純日文 SRT 字幕",
+        "expertise": "精通日語網路文化、次文化、遊戲與音樂領域",
+        "asr_issue": (
+            "語音辨識極易將專有名詞、人名、歌曲名、圈內術語轉成「同音異字」或「怪異片假名」"
+            "（例如：將活動「公演」誤聽為「公園」、將人名或歌名拆成不合邏輯的漢字）。"
+        ),
+        "asr_fix": "回溯修正日文原文中的同音誤字、錯誤漢字拼寫與不自然斷詞，還原說話者真正想表達的日文詞彙",
+        "work_orig": "先確認其正確日文原名並修正日文行",
+        "honorific_zh": (
+            "修正同音誤判的人名或團體名；中文譯文中的日文敬稱可依語境自然處理"
+            "（例如「〜さん」譯為「桑」或「先生/小姐」，「〜ちゃん」保留「醬」或原名）。"
+        ),
+        "honorific_other": "修正同音誤判的人名或團體名；譯文中的日文敬稱（如「〜さん」「〜ちゃん」）依語境自然處理。",
+        "filler": "「あの」「えっと」「なんか」等口頭禪與拉長音，依語氣自然融入譯文，不必每一個都硬翻成無意義的贅字。",
+    },
+    "en": {
+        "name": "英文",
+        "srt_desc": "純英文 SRT 字幕",
+        "expertise": "精通英語網路文化、次文化、遊戲與音樂領域",
+        "asr_issue": (
+            "語音辨識極易將專有名詞、人名、歌曲名、縮寫與連音轉成「同音誤字」或「拼寫錯誤」"
+            "（例如：將專有名詞或圈內術語誤聽為常見單字、大小寫與斷句錯位）。"
+        ),
+        "asr_fix": "回溯修正英文原文中的同音誤字、拼寫錯誤、大小寫與不自然斷詞，還原說話者真正想表達的英文詞彙",
+        "work_orig": "先確認其正確英文原名並修正英文行",
+        "honorific_zh": "修正同音誤判的人名、頻道名、團體名或外號；中文譯文中的稱呼依語境自然處理。",
+        "honorific_other": "修正同音誤判的人名、頻道名、團體名或外號；譯文中的稱呼依語境自然處理。",
+        "filler": "「uh」「um」「like」「you know」等口頭禪與語氣詞，依語氣自然融入譯文，不必每一個都硬翻成無意義的贅字。",
+    },
+    "ko": {
+        "name": "韓文",
+        "srt_desc": "純韓文 SRT 字幕",
+        "expertise": "精通韓語網路文化、次文化、流行音樂與遊戲領域",
+        "asr_issue": (
+            "語音辨識極易將專有名詞、人名、歌曲名、外來語與連音轉成「同音異字」或「錯誤分詞」"
+            "（例如：將人名、團體名或圈內縮略語拆成不合邏輯的韓文字）。"
+        ),
+        "asr_fix": "回溯修正韓文原文中的同音誤字、拼寫錯誤與不自然分詞，還原說話者真正想表達的韓文詞彙",
+        "work_orig": "先確認其正確韓文原名並修正韓文行",
+        "honorific_zh": (
+            "修正同音誤判的人名或團體名；中文譯文中的韓文稱謂（如「오빠」「언니」「형」「누나」「〜님」「〜씨」）依語境自然處理。"
+        ),
+        "honorific_other": "修正同音誤判的人名或團體名；譯文中的韓文稱謂與敬稱依語境自然處理。",
+        "filler": "「어」「음」「그냥」「막」等口頭禪與語氣詞，依語氣自然融入譯文，不必每一個都硬翻成無意義的贅字。",
+    },
+    "zh-CN": {
+        "name": "簡體中文",
+        "srt_desc": "純簡體中文 SRT 字幕",
+        "expertise": "精通華語網路文化、次文化、遊戲與音樂領域",
+        "asr_issue": "語音辨識極易將專有名詞、人名、歌曲名、網路梗與圈內術語轉成「同音錯別字」或「怪異斷詞」。",
+        "asr_fix": "回溯修正簡體中文原文中的同音錯別字、專有名詞拼寫與不自然斷詞，還原說話者真正想表達的詞彙",
+        "work_orig": "先確認其正確作品名稱並修正原文行",
+        "honorific_zh": "修正同音誤判的人名、團體名與稱呼，並依目標語境自然調整用語。",
+        "honorific_other": "修正同音誤判的人名、團體名與稱呼，並依語境自然翻成目標語言習慣的說法。",
+        "filler": "「那個」「就是」「然後」「嗯」等口頭禪與拉長音，依語氣自然融入譯文，不必每一個都硬翻成無意義的贅字。",
+    },
+    "auto": {
+        "name": "原文",
+        "srt_desc": "純原文 SRT 字幕（請先自動判斷主要語言）",
+        "expertise": "精通多國語言網路文化、次文化、遊戲與音樂領域",
+        "asr_issue": "語音辨識極易將專有名詞、人名、歌曲名與圈內術語轉成「同音誤字」、「怪異音譯」或「拼寫錯誤」。",
+        "asr_fix": "回溯修正原文中的同音誤字、錯誤拼寫與不自然斷詞，還原說話者真正想表達的詞彙",
+        "work_orig": "先確認其正確原名並修正原文行",
+        "honorific_zh": "修正同音誤判的人名、團體名與敬稱；中文譯文中的稱呼依語境自然處理。",
+        "honorific_other": "修正同音誤判的人名、團體名與稱呼，並依語境自然處理。",
+        "filler": "原文中的口頭禪、停頓詞與拉長音，依語氣自然融入譯文，不必每一個都硬翻成無意義的贅字。",
+    },
+}
+
+
+def _resolve_target_prompt(target_label: str) -> dict[str, str]:
+    raw = (target_label or "").strip()
+    code = match_code(raw, TARGET_LANGS, allow_custom=True) or "zh-TW"
+    if code == "zh-TW":
+        return {
+            "code": code,
+            "display": "臺灣繁體中文",
+            "audience": "臺灣觀眾",
+            "line_name": "中文行",
+            "is_zh": "1",
+            "work_rule": (
+                "中文行請加上《書名號》，並優先採用**華語圈最通用的正式譯名**"
+                "（若該作品在華語圈普遍直接保留英文或原名，則保留通用寫法）。"
+            ),
+            "script_rule_title": "純繁體中文限制（零容忍）",
+            "script_rule_body": (
+                "中文行**嚴禁出現任何簡體字**（如「后、里、发、觉、体、转、么、于」等），"
+                "且須符合臺灣繁體中文的用字與標點習慣。"
+            ),
+        }
+    if code == "zh-CN":
+        return {
+            "code": code,
+            "display": "簡體中文",
+            "audience": "華語觀眾",
+            "line_name": "中文行",
+            "is_zh": "1",
+            "work_rule": (
+                "中文行請加上《書名號》，並優先採用**華語圈最通用的正式譯名**"
+                "（若該作品在華語圈普遍直接保留英文或原名，則保留通用寫法）。"
+            ),
+            "script_rule_title": "純簡體中文規範",
+            "script_rule_body": "中文行須統一使用規範簡體中文與標點習慣，不可夾雜繁簡混用。",
+        }
+    display = raw or code
+    for pair_code, pair_label in TARGET_LANGS:
+        if pair_code == code:
+            display = pair_label
+            break
+    return {
+        "code": code,
+        "display": display,
+        "audience": f"{display}母語觀眾",
+        "line_name": f"{display}譯文行",
+        "is_zh": "",
+        "work_rule": (
+            f"{display}譯文行請依該語言習慣標示作品名稱，並優先採用該語區最通用的正式譯名"
+            "（若普遍直接保留原名，則保留通用寫法）。"
+        ),
+        "script_rule_title": f"自然{display}規範",
+        "script_rule_body": (
+            f"譯文行須完全符合{display}的自然語法、用字與標點習慣，"
+            "不可殘留未翻完的原文（專有名詞與習慣保留詞除外）。"
+        ),
+    }
+
+
 def ai_subtitle_prompt(source_label: str, target_label: str) -> str:
-    source = source_label.strip() or "日文"
-    target = target_label.strip() or "繁體中文"
+    source_code = match_code(source_label, TRANSLATE_LANGS) or "ja"
+    src = _SOURCE_PROMPT_PROFILES.get(source_code, _SOURCE_PROMPT_PROFILES["auto"])
+    tgt = _resolve_target_prompt(target_label)
+
+    src_name = src["name"]
+    src_original = "原文" if src_name == "原文" else f"{src_name}原文"
+    tgt_display = tgt["display"]
+    honorific_rule = src["honorific_zh"] if tgt["is_zh"] else src["honorific_other"]
+    filler_rule = src["filler"].replace("譯文", "中文") if tgt["is_zh"] else src["filler"]
+
     return (
-        f"我附上了一份 SRT 字幕，是語音辨識得到的{source}口語。請翻成自然的{target}。\n"
+        f"你是一位{src['expertise']}的專業字幕翻譯與校對師。\n"
+        f"我會提供一份由語音辨識（ASR）產生的{src['srt_desc']}。請你直接透過三階段推理與校對流程，"
+        f"將{src_original}除錯潤字並翻譯成自然道地的「{tgt_display}」，最後輸出標準雙語 `.srt` 檔案。\n"
         "\n"
-        "請把完整結果寫成一個可下載的 .srt 檔，檔名用翻譯結果.srt。\n"
-        "檔案裡只能有 SRT 本文。對話裡不要貼出全文，也不要加說明。\n"
-        "如果這個環境不能提供下載，再把完整 SRT 放進一個程式碼區塊，方便一次複製。\n"
+        "---\n"
         "\n"
-        "必須遵守：\n"
-        "1. 序號與時間軸原樣保留，不要合併、刪除、拆開或改時間。\n"
-        f"2. 每一段兩行：第一行維持原文，第二行是{target}譯文。\n"
-        "3. 譯文用口語，像聽直播的人在說話，不要書面腔，也不要逐字硬翻。\n"
-        "4. 辨識錯的地方依上下文修正意思，不要補上原文沒有的內容。\n"
-        "5. 人名、歌名、平台名稱可保留原文；必要時在譯文裡用聽得懂的說法。\n"
-        "6. 語氣詞和拉長音保留語氣即可。\n"
-        "7. 每一段都要翻完，不可以摘要、省略，或只做前面一部分。\n"
+        "### 一、 三階段全自動處理邏輯（必須在內部嚴格執行後再輸出）\n"
+        "\n"
+        "1. **第一階段：全篇通讀與背景自動推理（Global Context Inference）**\n"
+        "    - 在動筆翻譯前，請先快速掃描整份 SRT 字幕的頭尾與高頻詞彙，自行建立這份音檔的「背景知識庫」：\n"
+        "        - 判斷直播／影片類型（如：個人雜談、雙人連動、遊戲實況、歌回、企劃訪談等）。\n"
+        "        - 推斷說話者身分、常見口頭禪、性格與說話節奏（如：自嘲、毒舌、謙虛、嗨咖等）。\n"
+        "        - 盤點全篇反覆出現的**人名、團體名、歌曲名、遊戲名稱、活動名稱與圈內術語**。\n"
+        f"2. **第二階段：ASR 語音辨識除錯與{src_name}潤字**\n"
+        f"    - {src['asr_issue']}\n"
+        f"    - 請依據第一階段推斷出的背景知識與領域常識，{src['asr_fix']}，但**不可擅自增減原意或改寫句型**。\n"
+        f"3. **第三階段：自然口語化翻譯（{tgt_display}）**\n"
+        f"    - 譯文必須像{tgt['audience']}在看直播時聽到的自然口語，貼合第一階段判讀出的說話者語氣與情緒起伏，避免生硬的逐字機翻或書面腔。\n"
+        "\n"
+        "---\n"
+        "\n"
+        "### 二、 專有名詞與用字規範\n"
+        "\n"
+        "1. **歌曲／作品／遊戲名稱處理**：\n"
+        f"    - 遇到歌名、動畫、遊戲或企劃名稱時，{src['work_orig']}。\n"
+        f"    - {tgt['work_rule']}\n"
+        "2. **人名與稱呼**：\n"
+        f"    - {honorific_rule}\n"
+        f"3. **{tgt['script_rule_title']}**：\n"
+        f"    - {tgt['script_rule_body']}\n"
+        "4. **語氣詞處理**：\n"
+        f"    - {filler_rule}\n"
+        "\n"
+        "---\n"
+        "\n"
+        "### 三、 輸出格式嚴格限制\n"
+        "\n"
+        "1. **檔案交付與防截斷**：\n"
+        "    - 直接產出可下載的 `.srt` 檔案（對話回覆中**不要貼出字幕全文**，僅需簡短列出你推斷出的影片背景與修正的重點專有名詞即可；若這個環境不支援提供檔案下載，再把完整 `.srt` 放進程式碼區塊方便一次複製）。\n"
+        "    - 若字幕行數過多超過單次輸出上限，請自動拆分成 `Part1`、`Part2` 等多個完整檔案，**絕對不可摘要、省略或中途截斷**。\n"
+        "2. **結構鎖死**：\n"
+        "    - 序號與時間軸必須 100% 原樣保留，不可合併、刪除或拆開段落（僅修正明顯的跨小時時間軸系統筆誤）。\n"
+        "    - 每一段固定為四行結構：\n"
+        "        1. 序號\n"
+        "        2. 時間軸\n"
+        f"        3. 修正後的正確{src_original}\n"
+        f"        4. {tgt_display}譯文\n"
     )
 
 
@@ -1076,10 +1248,11 @@ class App:
         tk.Button(row, text="選擇檔案", font=(FONT, 9), command=self._choose_mux_media).pack(side="left", padx=(8, 0))
 
         self._label(tab, "字幕檔")
-        self._hint(tab, "選中文字幕或中日對照字幕。若和影片同名，選好影片後會自動帶入。")
+        self._hint(tab, "選字幕後會自動判斷語言組合並決定檔名前綴（譯文在前、原文在後，如日→中為【中日字幕】）。若和影片同名會自動帶入。")
         srt_row = tk.Frame(tab)
         srt_row.pack(fill="x", padx=16)
         self.mux_srt = tk.StringVar()
+        self.mux_srt.trace_add("write", lambda *_: self._sync_mux_preview())
         tk.Entry(srt_row, textvariable=self.mux_srt, font=("Consolas", 10)).pack(side="left", fill="x", expand=True, ipady=4)
         tk.Button(srt_row, text="選擇字幕", font=(FONT, 9), command=self._choose_mux_srt).pack(side="left", padx=(8, 0))
 
@@ -1091,7 +1264,7 @@ class App:
             values=[label for _, label in BURN_SIZE_CHOICES],
         ).pack(anchor="w", padx=16)
 
-        self.mux_preview = tk.StringVar(value="產出檔名：【中日字幕】原檔名.mp4，放在來源旁邊。")
+        self.mux_preview = tk.StringVar(value="產出檔名：依字幕語言自動命名（如【中日字幕】原檔名.mp4），放在來源旁邊。")
         tk.Label(tab, textvariable=self.mux_preview, font=(FONT, 9), fg="#6B7280", anchor="w", justify="left", wraplength=820).pack(
             anchor="w", padx=16, pady=(10, 0)
         )
@@ -1182,15 +1355,25 @@ class App:
 
     def _sync_mux_preview(self):
         raw = self.mux_media.get().strip().strip('"')
+        srt_raw = self.mux_srt.get().strip().strip('"')
+        srt_path = Path(srt_raw) if srt_raw else None
         if not raw:
-            self.mux_preview.set("產出檔名：【中日字幕】原檔名.mp4，放在來源旁邊。")
+            if srt_path and srt_path.is_file():
+                prefix, lang_desc = subtitle_prefix_info(srt_path)
+                lang_note = f"（偵測為 {lang_desc}）" if lang_desc else ""
+                self.mux_preview.set(f"產出檔名：{prefix}原檔名.mp4{lang_note}，放在來源旁邊。")
+            else:
+                self.mux_preview.set("產出檔名：依字幕語言自動命名（如【中日字幕】原檔名.mp4），放在來源旁邊。")
             return
         path = Path(raw)
-        name = mux_output_stem(path) + ".mp4"
+        name = mux_output_stem(path, srt_path) + ".mp4"
+        _prefix, lang_desc = subtitle_prefix_info(srt_path)
         if path.suffix.lower() in {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma"}:
             note = "聲音檔會做成黑底 MP4"
         else:
             note = "字幕封進原影片"
+        if lang_desc:
+            note = f"偵測為 {lang_desc}，{note}"
         self.mux_preview.set(f"產出：{name}（{note}，放在來源旁邊）")
 
     def _choose_subtitle(self):
@@ -1215,11 +1398,15 @@ class App:
         )
 
     def _copy_translate_prompt(self):
-        text = ai_subtitle_prompt(self.tr_lang.get(), self.tr_target.get())
+        source = self.tr_lang.get()
+        target = self.tr_target.get()
+        text = ai_subtitle_prompt(source, target)
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update()
-        self.tr_status.set("已複製提示。請附上第二步的原文 SRT，一起貼給 AI。")
+        src_name = _SOURCE_PROMPT_PROFILES.get(match_code(source, TRANSLATE_LANGS) or "ja", _SOURCE_PROMPT_PROFILES["auto"])["name"]
+        tgt_name = _resolve_target_prompt(target)["display"]
+        self.tr_status.set(f"已複製提示（{src_name} → {tgt_name}）。請附上第二步的原文 SRT，一起貼給 AI。")
 
     def _open(self, path: Path):
         try:
