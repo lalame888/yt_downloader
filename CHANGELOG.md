@@ -5,15 +5,23 @@
 ## [1.0.2] - 2026-12-12
 
 ### 新增
-- 語音轉字幕新增 Cohere Transcribe 2（2B）與 Transcribe 2 Nano（450M）模型，支援時間戳、自動判斷語言與「去除口語贅詞」選項。
-- 下載影片新增「帳號權限」選項，支援透過 Firefox 讀取登入狀態、在目前使用的 Chrome／Edge 開啟分頁，或匯入 `cookies.txt` 下載會員限定或需登入的影片。
-- 專案加入統一版本號 `APP_VERSION`（顯示於視窗標題與打包執行檔的 Windows 檔案版本資訊）。
-- 新增 GitHub Actions CI/CD 流程，推送 `release/v版本號` 分支時自動打包 Windows 執行檔並建立 GitHub Release。
-- 新增 TwitCasting 網站支援瀏覽器登入憑證一鍵同步與管理功能並完善發版與 CI/CD 機制。
+- **TwitCasting 直播存檔下載**：支援下載 TwitCasting 單段與多段錄播存檔（自動合併為 MP4／MP3）、自動依實況主與標題命名，並加入網址防呆驗證與 HLS 下載進度回報。
+- **登入憑證管理與瀏覽器一鍵同步**：
+  - 內建 Chrome／Edge 瀏覽器擴充功能（`browser_extension`），可一鍵將 YouTube 與 TwitCasting 登入憑證同步至本機憑證庫。
+  - 同步支援剪貼簿 cURL 匯入、自動抓取「下載」資料夾最新 `cookies.txt` 與手動選檔，下載時自動套用已存憑證。
+- **Cohere Transcribe 2 語音轉字幕模型**：新增 Transcribe 2（2B）與 Transcribe 2 Nano（450M），支援時間戳、自動判斷語言與「去除口語贅詞」選項。
+- **AI 多檔字幕合併為 SRT**：第三步驟新增「合併多檔為 SRT」按鈕，可一次選取多個 `.md`、`.txt` 或 `.srt` 檔案，自動濾除 Markdown 程式碼區塊與說明文字、**直接依內容中的 SRT 時間軸與序號排序**並重新連續編號，產出標準 `.srt` 檔至來源資料夾。
+- **封入字幕語言自動偵測與動態檔名前綴**：第四步驟自動辨識字幕檔的原文與譯文語言，依「譯文在前、原文在後」動態命名（如日→中為 `【中日字幕】`、英→中為 `【中英字幕】`、純單語為 `【中文字幕】` 等），並即時預覽產出檔名。
+- **四步驟流程自動銜接**：
+  - 第一步下載完成後，優先將 MP3（無 MP3 則用 MP4）自動帶入第二步，並優先將 MP4（無 MP4 則用 MP3）自動帶入第四步。
+  - 第二步轉譯完成後，自動將產出的原文字幕路徑帶入第三步。
+- **應用程式自動檢查與一鍵更新**：啟動時於背景檢查 GitHub Releases 新版本，可透過更新視窗直接下載並套用新版（更新時自動保留 `downloads`、`auth_store`、`py_packages` 與 `cookies.txt`；原始碼模式支援 `git pull`）。
+- **版本管理與 CI/CD 自動發版**：導入統一版本號 `APP_VERSION`（顯示於視窗標題與 Windows 執行檔版本資訊），並新增 GitHub Actions 流程，推送 `release/v版本號` 分支時自動打包 Windows 執行檔並建立 GitHub Release。
 
 ### 改善與調整
-- 改善語音辨識環境檢查與自動安裝：選用 Transcribe 2 時自動檢查並提示安裝 PyTorch／transformers；打包版會自動從 PyPI 下載 CUDA wheel，若顯示卡程式庫安裝或載入失敗可選擇改用 CPU 繼續執行。
-- 封入字幕產出檔名調整為 `【中日字幕】原檔名.mp4`。
+- **升級第三步驟「複製給 AI 的提示」**：依原文與譯文語言動態組合三階段校對與自然口語翻譯提示詞；若已選取字幕檔，會自動於開頭註明影片檔名以協助 AI 判斷背景與專有名詞。
+- **強化 YouTube 會員限定與受保護影片下載**：自動偵測本機 JS Runtime（Node.js／Deno／Bun／QuickJS）、遇到格式受限時自動切換備用客戶端重試，並在 Cookie 失效或權限不足時提供明確的中文排查提示。
+- **改善語音辨識環境檢查與自動安裝**：選用 Transcribe 2 時自動檢查並提示安裝 PyTorch／transformers（打包版自動從 PyPI 下載 CUDA wheel）；若顯示卡程式庫安裝或載入失敗，可選擇改用 CPU 繼續執行。
 
 ### 使用方式
 - Windows 執行檔。請解壓整個資料夾後，執行 `yt_downloader.exe`。只拿 exe 無法執行。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import threading
 import tkinter as tk
 import webbrowser
@@ -44,6 +45,7 @@ from media_tools import (
     match_code,
     match_model,
     match_video_quality,
+    merge_subtitle_files,
     mux_output_stem,
     mux_subtitle,
     open_folder,
@@ -213,7 +215,27 @@ def _resolve_target_prompt(target_label: str) -> dict[str, str]:
     }
 
 
-def ai_subtitle_prompt(source_label: str, target_label: str) -> str:
+_PROMPT_LANG_SUFFIX = re.compile(
+    r"\.[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?(?:\+[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)?$"
+)
+
+
+def _prompt_video_name(subtitle_path: str | Path | None) -> str:
+    raw = str(subtitle_path or "").strip().strip('"')
+    if not raw:
+        return ""
+    stem = Path(raw).stem.strip()
+    if not stem:
+        return ""
+    cleaned = _PROMPT_LANG_SUFFIX.sub("", stem).strip()
+    return cleaned or stem
+
+
+def ai_subtitle_prompt(
+    source_label: str,
+    target_label: str,
+    subtitle_path: str | Path | None = None,
+) -> str:
     source_code = match_code(source_label, TRANSLATE_LANGS) or "ja"
     src = _SOURCE_PROMPT_PROFILES.get(source_code, _SOURCE_PROMPT_PROFILES["auto"])
     tgt = _resolve_target_prompt(target_label)
@@ -223,8 +245,11 @@ def ai_subtitle_prompt(source_label: str, target_label: str) -> str:
     tgt_display = tgt["display"]
     honorific_rule = src["honorific_zh"] if tgt["is_zh"] else src["honorific_other"]
     filler_rule = src["filler"].replace("譯文", "中文") if tgt["is_zh"] else src["filler"]
+    video_name = _prompt_video_name(subtitle_path)
+    header = f"這是 [ {video_name} ] 的語音辨識原文字幕。\n\n" if video_name else ""
 
     return (
+        f"{header}"
         f"你是一位{src['expertise']}的專業字幕翻譯與校對師。\n"
         f"我會提供一份由語音辨識（ASR）產生的{src['srt_desc']}。請你直接透過三階段推理與校對流程，"
         f"將{src_original}除錯潤字並翻譯成自然道地的「{tgt_display}」，最後輸出標準雙語 `.srt` 檔案。\n"
@@ -1218,9 +1243,12 @@ class App:
         )
         self._hint(tab, "兩個檔案都會放在來源檔的同一資料夾。對照檔是原文在上、譯文在下。")
         self._label(tab, "交給其他 AI", (12, 4))
-        self._hint(tab, "內建翻譯品質有限。複製提示後，把第二步產出的原文 SRT 附上，一起貼給 Gemini 或其他 AI。對方會給可下載的 SRT；不能下載時，會改放進程式碼區塊。")
-        tk.Button(tab, text="複製提示", font=(FONT, 9), command=self._copy_translate_prompt).pack(
-            anchor="w", padx=16, pady=(6, 0)
+        self._hint(tab, "內建翻譯品質有限。複製提示後，把第二步產出的原文 SRT 附上，一起貼給 Gemini 或其他 AI。若 AI 分多段輸出（.md / .txt / .srt），可點旁邊按鈕，會自動依內容的 SRT 時間軸與序號排序合併為單一 SRT。")
+        ai_row = tk.Frame(tab)
+        ai_row.pack(anchor="w", padx=16, pady=(6, 0))
+        tk.Button(ai_row, text="複製提示", font=(FONT, 9), command=self._copy_translate_prompt).pack(side="left")
+        tk.Button(ai_row, text="合併多檔為 SRT", font=(FONT, 9), command=self._merge_ai_subtitles).pack(
+            side="left", padx=(8, 0)
         )
 
         buttons = tk.Frame(tab)
@@ -1400,13 +1428,82 @@ class App:
     def _copy_translate_prompt(self):
         source = self.tr_lang.get()
         target = self.tr_target.get()
-        text = ai_subtitle_prompt(source, target)
+        subtitle_raw = self.tr_path.get()
+        text = ai_subtitle_prompt(source, target, subtitle_raw)
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update()
         src_name = _SOURCE_PROMPT_PROFILES.get(match_code(source, TRANSLATE_LANGS) or "ja", _SOURCE_PROMPT_PROFILES["auto"])["name"]
         tgt_name = _resolve_target_prompt(target)["display"]
-        self.tr_status.set(f"已複製提示（{src_name} → {tgt_name}）。請附上第二步的原文 SRT，一起貼給 AI。")
+        video_name = _prompt_video_name(subtitle_raw)
+        if video_name:
+            self.tr_status.set(f"已複製提示（{src_name} → {tgt_name}，已帶入：{video_name}）。請附上原文 SRT，一起貼給 AI。")
+        else:
+            self.tr_status.set(f"已複製提示（{src_name} → {tgt_name}）。請附上第二步的原文 SRT，一起貼給 AI。")
+
+    def _merge_ai_subtitles(self):
+        ref_raw = self.tr_path.get().strip().strip('"')
+        initial_dir = str(self.translate_last)
+        if ref_raw:
+            ref_path = Path(ref_raw)
+            if ref_path.is_dir():
+                initial_dir = str(ref_path)
+            elif ref_path.parent.exists():
+                initial_dir = str(ref_path.parent)
+        selected = filedialog.askopenfilenames(
+            title="選擇多個要合併的字幕檔（將依內容的 SRT 時間軸與序號排序）",
+            initialdir=initial_dir,
+            filetypes=[
+                ("字幕與文字檔", "*.srt *.md *.txt"),
+                ("Markdown 檔", "*.md"),
+                ("SRT 字幕", "*.srt"),
+                ("純文字檔", "*.txt"),
+                ("全部檔案", "*.*"),
+            ],
+        )
+        if not selected:
+            return
+        try:
+            out_path, ordered_details, cue_count = merge_subtitle_files(list(selected), reference=ref_raw or None)
+        except Exception as exc:
+            messagebox.showerror("合併失敗", str(exc))
+            return
+        self.translate_last = out_path.parent
+        order_names = " → ".join(
+            f"{p.name} ({lbl})" if lbl else f"{p.name} (無字幕段)"
+            for p, lbl, _cnt in ordered_details
+        )
+        self.tr_log.insert("end", f"合併順序（{len(ordered_details)} 檔）：{order_names}\n")
+        summary = f"已合併 {len(ordered_details)} 個檔案（共 {cue_count} 段字幕）：{out_path.name}"
+        self.tr_log.insert("end", f"輸出檔案：{out_path}\n")
+        self.tr_log.see("end")
+        self.tr_status.set(summary)
+        if not self.mux_srt.get().strip():
+            self.mux_srt.set(str(out_path))
+        lines = [
+            f"{i}. {p.name}（{lbl} 起，{cnt} 段）" if cnt else f"{i}. {p.name}（未偵測到 SRT 段落，已略過）"
+            for i, (p, lbl, cnt) in enumerate(ordered_details, 1)
+        ]
+        detail = (
+            f"已依 SRT 時間軸與序號合併 {len(ordered_details)} 個檔案：\n"
+            + "\n".join(lines)
+            + f"\n\n共 {cue_count} 段字幕（已自動重新連續編號）。\n\n已儲存到：\n{out_path}"
+        )
+        messagebox.showinfo("合併完成", detail)
+
+    def _apply_downloaded_media(self, whisper_path: Path | None, mux_path: Path | None):
+        if whisper_path:
+            self.whisper_mode.set("file")
+            self._sync_whisper_mode()
+            self.whisper_source.set(str(whisper_path))
+            self.whisper_last = whisper_path.parent
+        if mux_path:
+            self.mux_media.set(str(mux_path))
+            self.mux_last = mux_path.parent
+
+    def _apply_transcribed_srt(self, srt_path: Path):
+        self.tr_path.set(str(srt_path))
+        self.translate_last = srt_path.parent
 
     def _open(self, path: Path):
         try:
@@ -1452,6 +1549,20 @@ class App:
                 )
                 self.dl_last = result.folder
                 names = [path.name for path in (result.mp4, result.mp3) if path]
+                whisper_media = result.mp3 or result.mp4
+                mux_media = result.mp4 or result.mp3
+                if whisper_media or mux_media:
+                    try:
+                        self.root.after(
+                            0,
+                            lambda wp=whisper_media, mp=mux_media: self._apply_downloaded_media(wp, mp),
+                        )
+                    except tk.TclError:
+                        pass
+                    if whisper_media:
+                        report(f"已自動帶入第二步（語音轉字幕）：{whisper_media.name}")
+                    if mux_media:
+                        report(f"已自動帶入第四步（封入字幕）：{mux_media.name}")
                 report("完成：" + "、".join(names))
                 self._finish_ok("完成", "已儲存到：\n" + str(result.folder))
             except Exception as exc:
@@ -1562,6 +1673,11 @@ class App:
                     force_cpu=force_cpu,
                 )
                 self.whisper_last = srt_path.parent
+                try:
+                    self.root.after(0, lambda p=srt_path: self._apply_transcribed_srt(p))
+                except tk.TclError:
+                    pass
+                report(f"已自動帶入第三步（字幕翻譯）：{srt_path.name}")
                 report(f"完成：{srt_path.name}")
                 self._finish_ok("完成", "字幕已儲存：\n" + str(srt_path))
             except Exception as exc:

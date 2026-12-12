@@ -3236,6 +3236,147 @@ def _plain_stem(path: Path) -> str:
     return stem or path.stem
 
 
+_MERGE_CODEBLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+_MERGE_TIMING_RE = re.compile(
+    r"^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})(\s+.*)?$"
+)
+_MERGE_MD_NOISE_RE = re.compile(r"^\s*(?:```.*|[-*_]{3,})\s*$")
+
+
+def _parse_merge_timing(match: re.Match[str]) -> tuple[float, str, str]:
+    h1, m1, s1, ms1, h2, m2, s2, ms2, tail = match.groups()
+    ms1 = ms1.ljust(3, "0")[:3]
+    ms2 = ms2.ljust(3, "0")[:3]
+    start_sec = int(h1) * 3600 + int(m1) * 60 + int(s1) + int(ms1) / 1000.0
+    start_label = f"{int(h1):02d}:{m1}:{s1}"
+    extra = (tail or "").rstrip()
+    timing = f"{int(h1):02d}:{m1}:{s1},{ms1} --> {int(h2):02d}:{m2}:{s2},{ms2}{extra}"
+    return start_sec, start_label, timing
+
+
+def _extract_srt_entries(raw: str) -> list[tuple[float, int | None, str, str, list[str]]]:
+    """抽取 SRT 段落，回傳 [(起始秒數, 原序號或None, 起始時間字串, 標準化時間軸, 字幕行清單), ...]。"""
+    text = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = _MERGE_CODEBLOCK_RE.findall(text)
+    srt_blocks = [blk for blk in blocks if "-->" in blk]
+    if srt_blocks:
+        text = "\n\n".join(srt_blocks)
+
+    lines = text.split("\n")
+    entries: list[tuple[float, int | None, str, str, list[str]]] = []
+    i = 0
+    total = len(lines)
+    while i < total:
+        m = _MERGE_TIMING_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        orig_index: int | None = None
+        if i > 0:
+            prev = lines[i - 1].strip()
+            if prev.isdigit():
+                orig_index = int(prev)
+        start_sec, start_label, timing = _parse_merge_timing(m)
+        i += 1
+        body: list[str] = []
+        while i < total:
+            line = lines[i]
+            stripped = line.strip()
+            if not stripped:
+                i += 1
+                break
+            if _MERGE_MD_NOISE_RE.match(line):
+                i += 1
+                break
+            if _MERGE_TIMING_RE.match(line):
+                break
+            if stripped.isdigit() and i + 1 < total and _MERGE_TIMING_RE.match(lines[i + 1]):
+                break
+            body.append(stripped)
+            i += 1
+        if body:
+            entries.append((start_sec, orig_index, start_label, timing, body))
+    return entries
+
+
+def _unique_merged_srt_path(folder: Path, base_name: str) -> Path:
+    stem = _INVALID.sub("_", base_name).strip(" .") or "merged"
+    candidate = folder / f"{stem}.merged.srt"
+    if not candidate.exists():
+        return candidate
+    idx = 2
+    while True:
+        alt = folder / f"{stem}.merged({idx}).srt"
+        if not alt.exists():
+            return alt
+        idx += 1
+
+
+def merge_subtitle_files(
+    files: list[Path | str],
+    reference: Path | str | None = None,
+) -> tuple[Path, list[tuple[Path, str, int]], int]:
+    """讀取多個 .md/.txt/.srt 內的 SRT 時間軸與序號排序，合併為單一標準 .srt 檔。
+
+    回傳：(輸出 SRT 路徑, [(排序後檔案路徑, 首段起始時間字串, 該檔段落數), ...], 總段落數)
+    """
+    paths = [Path(f) for f in files if str(f).strip()]
+    if not paths:
+        raise RuntimeError("請至少選擇一個要合併的字幕檔案。")
+    missing = [p for p in paths if not p.is_file()]
+    if missing:
+        raise RuntimeError(f"找不到檔案：{missing[0]}")
+
+    parsed_files: list[tuple[tuple[int, float, int, str], Path, list[tuple[float, int | None, str, str, list[str]]]]] = []
+    for path in paths:
+        raw = read_text(path)
+        entries = _extract_srt_entries(raw)
+        if entries:
+            first_start, first_idx, _label, _timing, _body = entries[0]
+            sort_key = (0, first_start, first_idx if first_idx is not None else 10**9, path.name.lower())
+        else:
+            sort_key = (1, float("inf"), 10**9, path.name.lower())
+        parsed_files.append((sort_key, path, entries))
+
+    parsed_files.sort(key=lambda item: item[0])
+
+    all_entries: list[tuple[str, list[str]]] = []
+    ordered_details: list[tuple[Path, str, int]] = []
+    for _key, path, entries in parsed_files:
+        start_label = entries[0][2] if entries else ""
+        ordered_details.append((path, start_label, len(entries)))
+        for _start_sec, _orig_idx, _lbl, timing, body in entries:
+            all_entries.append((timing, body))
+
+    if not all_entries:
+        raise RuntimeError(
+            "所選檔案中找不到標準 SRT 時間軸（例如 00:00:01,000 --> 00:00:03,000），請確認檔案內容為 SRT 格式。"
+        )
+
+    target_dir: Path | None = None
+    base_name = ""
+    ref_raw = str(reference or "").strip().strip('"')
+    if ref_raw:
+        ref_path = Path(ref_raw)
+        if ref_path.is_dir():
+            target_dir = ref_path
+        elif ref_path.parent.exists():
+            target_dir = ref_path.parent
+            base_name = _plain_stem(ref_path)
+    if target_dir is None:
+        target_dir = parsed_files[0][1].parent
+    if not base_name:
+        base_name = "merged"
+
+    out_path = _unique_merged_srt_path(target_dir, base_name)
+    rendered = [
+        f"{idx}\n{timing}\n" + "\n".join(body)
+        for idx, (timing, body) in enumerate(all_entries, 1)
+    ]
+    out_path.write_text("\n\n".join(rendered) + "\n", encoding="utf-8")
+    return out_path, ordered_details, len(all_entries)
+
+
 def translate_subtitle(
     path: Path,
     source: str,

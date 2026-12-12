@@ -2,79 +2,151 @@
 
 版本：`v1.0.2`
 
-Windows 桌面程式。下載 YouTube 影片、用 Whisper 做字幕、翻譯字幕，再把字幕燒進影片。
+Windows 桌面工具，整合 **影片與直播存檔下載 → 語音轉字幕 → 字幕翻譯／AI 協作 → 字幕燒錄封入** 四步驟完整工作流，並內建登入憑證同步與應用程式自動更新。
 
-請只下載和處理你有權使用的內容。
+> 請只下載與處理你有權使用的內容。
 
-## 環境
+---
 
-- Windows
-- Python 3.11 或以上（此專案在 Python 3.13 上開發）
-- 語音辨識有 NVIDIA 顯示卡會使用 CUDA；沒有則改用 CPU，長影片會慢很多
-- Cohere Transcribe 2 另外需要 PyTorch。顯示卡是否可用，看 PyTorch 能不能看到 CUDA
+## 主要功能與四步驟流程
 
-## 安裝
+程式分為四個分頁，並支援**步驟間自動銜接**：
+
+1. **1. 下載影片**
+   - 支援 **YouTube**（一般影片、會員限定／需登入影片）與 **TwitCasting** 直播存檔（支援單段與多段錄播自動合併）。
+   - 可同時勾選輸出 **MP4** 與 **MP3**；MP4 畫質可選「最高」、「1080p」、「720p」或「480p」（無對應畫質時自動挑選最接近的較低畫質）。
+   - 內建 YouTube 強化下載機制：自動偵測本機 JS Runtime（Node.js／Deno／Bun／QuickJS）、遇格式受限時自動切換備用客戶端重試，並於 Cookie 失效或權限不足時提供中文排查指引。
+   - 下載完成後會依上傳日期與標題存於 `downloads/` 子資料夾，並自動：
+     - 優先將 **MP3**（無 MP3 則用 MP4）帶入第二步「語音轉字幕」。
+     - 優先將 **MP4**（無 MP4 則用 MP3）帶入第四步「封入字幕」。
+
+2. **2. 語音轉字幕**
+   - 可選本機音訊／影片檔，或直接貼網址自動下載音訊後辨識並產出原文字幕 `.srt`。
+   - 支援兩大語音模型家族：
+     - **Whisper**（faster-whisper）：支援常見預設模型，也可自行輸入新模型名稱（如 `large-v3`、`distil-large-v3`）。
+     - **Cohere Transcribe 2（2B）** 與 **Transcribe 2 Nano（450M）**：支援時間戳、自動判斷語言，並可勾選「去除口語贅詞」。
+   - 開始前會自動檢查執行環境；若缺少 CUDA 或 PyTorch／transformers 套件，會提示一鍵安裝，若顯示卡程式庫無法載入亦可選擇改用 CPU 繼續執行。
+   - 轉譯完成後，會自動將產出的 `.srt` 路徑帶入第三步「字幕翻譯」。
+
+3. **3. 字幕翻譯（含 AI 協作工具）**
+   - **內建翻譯**：透過 Google 翻譯（免金鑰，需網路）產出純譯文檔，以及「原文在上、譯文在下」的雙語對照檔；譯文語言可選常見選項或自訂語言代碼（如 `th`、`vi`、`pt-BR`）。
+   - **複製給 AI 的提示**：依所選「原文語言」與「譯文語言」自動產生三階段校對與自然口語化翻譯提示詞（涵蓋背景推理、ASR 除錯潤字、專有名詞與台灣繁體用語規範）。若上方輸入框已選取字幕檔，會自動讀取主檔名並於提示詞開頭註明 `這是 [ 影片檔名 ] 的語音辨識原文字幕。`，幫助 Gemini／Claude 等 AI 準確掌握影片主題與人名。
+   - **合併多檔為 SRT**：當 AI 因字數上限拆成多個 `.md`、`.txt` 或 `.srt` 檔輸出時，可一次多選檔案自動合併：
+     - 自動抽離 Markdown 程式碼區塊並濾除前後解說文字與分隔線。
+     - **直接依據檔案內容的 SRT 時間軸與序號排序**（不依賴檔名命名）並重新從 `1` 連續編號。
+     - 產出標準 `.merged.srt` 至來源字幕同一資料夾（不覆蓋原檔）；若第四步字幕欄為空會自動帶入。
+
+4. **4. 封入字幕**
+   - 將字幕硬燒進影片畫面並自動換行（支援 MP4／MKV／WEBM 等影片，亦支援將 MP3 等聲音檔做成黑底 MP4 加上字幕），確保 Windows 內建播放器正常顯示。
+   - 檔案大小可選「較小」、「接近原檔（預設）」或「較清晰」，預設會將位元率控制在原片附近避免體積暴增。
+   - **字幕語言自動偵測與動態命名**：自動分析字幕檔上行（原文）與下行（譯文）所屬語言，依「**譯文在前、原文在後**」規則動態決定輸出檔名前綴並即時預覽：
+     - 雙語範例：日→中為 `【中日字幕】原檔名.mp4`、英→中為 `【中英字幕】原檔名.mp4`、韓→中為 `【中韓字幕】原檔名.mp4`。
+     - 單語範例：純中文為 `【中文字幕】原檔名.mp4`、純日文為 `【日文字幕】原檔名.mp4`。
+
+---
+
+## 登入憑證管理（會員限定／需登入影片）
+
+在「1. 下載影片」點擊 **「管理登入憑證」** 即可設定 YouTube 與 TwitCasting 登入狀態。所有憑證僅儲存在本機 `auth_store/` 資料夾，程式不接收帳號密碼，下載時會自動套用已保存的憑證。
+
+提供兩種匯入方式：
+- **方法 A｜瀏覽器擴充功能一鍵同步（推薦）**：於 Chrome／Edge 載入未封裝擴充功能（選擇本程式資料夾內的 `browser_extension`），登入對應網站後點一下擴充圖示即可同步回主程式。
+- **方法 B｜手動／快速匯入**：支援直接貼上瀏覽器開發者工具複製的 cURL（bash／cmd）、一鍵讀取「下載」資料夾最新 `cookies.txt`，或手動選擇 Cookie 檔案。
+
+---
+
+## 自動檢查與一鍵更新
+
+- 程式啟動時會於背景檢查 GitHub Releases 是否有新版本，有更新時會在視窗頂部顯示提示列。
+- 點擊「立即更新」後，於更新視窗中可一鍵下載新版並自動套用：
+  - **打包執行檔模式**：自動下載新版壓縮檔並於背景覆蓋更新，**保留**本機 `downloads/`、`auth_store/`、`py_packages/` 與 `cookies.txt`。
+  - **原始碼模式**：直接執行 `git pull` 同步最新版本。
+
+---
+
+## 取得與執行方式
+
+### 方式一：直接使用打包執行檔（推薦）
+
+1. 至 [GitHub Releases](https://github.com/lalame888/yt_downloader/releases) 下載最新版 `yt_downloader-vX.Y.Z.zip`。
+2. **解壓縮整個資料夾**後執行 `yt_downloader.exe`（請勿單獨移出 `.exe` 執行）。
+3. 顯示卡程式庫未包進壓縮檔內；首次使用 GPU 語音轉字幕時若缺少程式庫，同意自動安裝後會存放於同資料夾的 `py_packages/`。
+
+### 方式二：從原始碼安裝與執行
+
+#### 環境需求
+- Windows 10 / 11
+- Python 3.11 以上（本專案於 Python 3.13 開發）
+- （選用）NVIDIA 顯示卡與對應驅動（GPU 加速語音辨識；無顯卡可改用 CPU）
+- （建議）本機安裝 Node.js、Deno 或 Bun 其中之一，可提升 YouTube 受保護／會員限定影片的解析成功率
+
+#### 安裝相依套件
+
+基本安裝：
 
 ```bat
 pip install -r requirements.txt
 ```
 
-有 NVIDIA 顯示卡、要在 GPU 上用 Whisper 辨識時，改裝：
+若有 NVIDIA 顯示卡並要在 GPU 上使用 Whisper，改裝：
 
 ```bat
 pip install -r requirements-gpu.txt
 ```
 
-要用 Cohere Transcribe 2 或 Nano 時再安裝。有 NVIDIA 顯示卡：
+若要使用 Cohere Transcribe 2 或 Transcribe 2 Nano（亦可在程式內選用模型時讓程式自動安裝）：
 
-```bat
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-pip install -r requirements-transcribe.txt
-```
+- 有 NVIDIA 顯示卡：
+  ```bat
+  pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+  pip install -r requirements-transcribe.txt
+  ```
+- 無顯示卡（CPU）：
+  ```bat
+  pip install torch torchaudio
+  pip install -r requirements-transcribe.txt
+  ```
 
-沒有顯示卡：
+#### 啟動程式
 
-```bat
-pip install torch torchaudio
-pip install -r requirements-transcribe.txt
-```
-
-在程式裡選 Transcribe 2 並同意安裝時，有顯示卡會自動安裝顯示卡版 PyTorch。
-
-## 啟動
-
-雙擊 `啟動器.bat` 會先檢查環境。缺少套件，或有 NVIDIA 顯示卡但缺少程式庫時，會先安裝再開啟視窗。也可以直接執行：
+雙擊 `啟動器.bat`（會自動檢查環境與缺少的套件後啟動），或於終端機執行：
 
 ```bat
 python yt_downloader.py
 ```
 
-## 分頁
+---
 
-1. **下載影片**：輸入網址，可同時勾選 MP4 和 MP3。MP4 畫質可選最高、1080p、720p 或 480p。會員限定或要登入才看得到的影片，請選 Firefox，程式會直接讀取目前的登入。Chrome 或 Edge 的按鈕只在正在使用的視窗加一個分頁。程式不接收密碼。檔案放在 `downloads/上傳日期與標題`。
-2. **語音轉字幕**：選本機檔案或網址，產生 SRT。模型可選 Whisper，或 Cohere Transcribe 2（2B）與 Transcribe 2 Nano（450M）。Transcribe 2 會寫入時間戳，可自動判斷語言，並可勾選去除口語贅詞。按下開始後會先檢查環境；選 Transcribe 2 時若還沒裝 PyTorch，會詢問是否現在安裝。Whisper 也可直接填新的模型名稱。
-3. **字幕翻譯**：譯文語言可選常見語言，或自行填語言代碼。會產出純譯文，以及原文在上、譯文在下的對照字幕。若要更好的翻譯，可複製頁面上的提示，把第二步的原文 SRT 附上，貼給 Gemini 或其他 AI。提示會要求對方提供可下載的 SRT。
-4. **封入字幕**：把字幕燒進畫面並自動換行，Windows 內建播放器才看得到。這一步會重新編碼。檔案大小可選較小、接近原檔或較清晰；預設接近原檔，位元率會限制在原片附近。
+## 專案結構
 
-`downloads/` 是執行後才產生的，不會放進版本庫。
+- `yt_downloader.py`：Tkinter 桌面主程式與四分頁介面
+- `media_tools.py`：下載（YouTube／TwitCasting）、語音轉字幕、翻譯、多檔 SRT 合併、語言偵測與 FFmpeg 字幕燒錄核心模組
+- `auth_sync.py`：本機憑證儲存管理、本機同步接收伺服器與 cURL／`cookies.txt` 匯入
+- `updater.py`：GitHub Releases 版本檢查與一鍵更新機制
+- `browser_extension/`：Chrome／Edge 登入憑證一鍵同步擴充功能（Manifest V3）
+- `build_release.py` / `build_release.bat`：Windows 執行檔打包腳本
+- `CHANGELOG.md`：各版本更新紀錄
 
-## 打包成執行檔
+> 執行後產生的 `downloads/`、`auth_store/`、`py_packages/` 與 `cookies.txt` 皆列於 `.gitignore`，不會納入版本庫。
 
-在專案資料夾雙擊 `build_release.bat`，或執行：
+---
+
+## 打包與自動發版（CI/CD）
+
+### 本機打包
+
+雙擊 `build_release.bat` 或執行：
 
 ```bat
 python build_release.py
 ```
 
-完成後的程式在 `release/yt_downloader/yt_downloader.exe`。顯示卡程式庫不會包進執行檔；若要使用 GPU，開始轉字幕時若缺少程式庫，同意安裝後會放到同資料夾的 `py_packages`。
+產出位置位於 `release/yt_downloader/yt_downloader.exe`（自動附帶 `browser_extension/` 與 Windows 檔案版本資訊）。
 
-## 自動打包與發版（CI/CD）
+### GitHub Actions
 
-專案已設定 GitHub Actions：
-
-- **CI（`.github/workflows/ci.yml`）**：推送到 `master`、`feature/**`、`release/**` 或建立 Pull Request 時，會自動進行 Python 語法檢查、驗證 `media_tools.APP_VERSION` 與 `CHANGELOG.md` 版本一致，並測試版本資訊檔產生。
-- **Release（`.github/workflows/release.yml`）**：推送 `release/v版本號` 分支（例如 `release/v1.0.2`）時，會自動：
-  1. 驗證分支版本號與 `media_tools.APP_VERSION`、`CHANGELOG.md` 一致。
-  2. 透過 `build_release.py` 打包 Windows 執行檔並壓縮成 `yt_downloader-v版本號.zip`。
-  3. 擷取 `CHANGELOG.md` 中對應版本號的更新內容作為說明文，自動建立（或更新）Git tag 與 GitHub Release。
-
+- **CI（`.github/workflows/ci.yml`）**：推送至 `master`、`feature/**`、`release/**` 或建立 Pull Request 時，自動執行 Python 語法檢查、驗證 `media_tools.APP_VERSION` 與 `CHANGELOG.md` 一致，並測試版本資訊檔產生。
+- **Release（`.github/workflows/release.yml`）**：推送 `release/v版本號` 分支（例如 `release/v1.0.2`）時自動執行：
+  1. 驗證分支版本號、`media_tools.APP_VERSION` 與 `CHANGELOG.md` 一致。
+  2. 透過 `build_release.py` 打包 Windows 執行檔並壓縮為 `yt_downloader-v版本號.zip`。
+  3. 擷取 `CHANGELOG.md` 對應版本區段作為說明文，自動建立或更新 Git tag 與 GitHub Release。
