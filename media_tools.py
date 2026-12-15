@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DOWNLOADS = APP_DIR / "downloads"
 
@@ -26,12 +26,12 @@ WHISPER_LANGS = [
 ]
 
 WHISPER_MODELS = [
-    ("small", "small（建議先用，約 500MB）"),
-    ("medium", "medium（約 1.5GB）"),
-    ("large-v3", "large-v3（最準、最慢，約 3GB）"),
-    ("large-v3-turbo", "turbo（速度較快）"),
-    ("cohere-transcribe-2.0-nano", "Transcribe 2 Nano（450M，較輕）"),
-    ("cohere-transcribe-2.0", "Transcribe 2（2B，較準）"),
+    ("large-v3", "large-v3（建議，效果最好）"),
+    ("large-v3-turbo", "turbo（效果好，速度較快）"),
+    ("cohere-transcribe-2.0", "Transcribe 2（效果好）"),
+    ("medium", "medium"),
+    ("cohere-transcribe-2.0-nano", "Transcribe 2 Nano（效果較差）"),
+    ("small", "small（效果較差）"),
 ]
 
 _TRANSCRIBE_REPOS = {

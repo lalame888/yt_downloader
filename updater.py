@@ -16,6 +16,10 @@ from pathlib import Path
 
 import requests
 
+# 給一般使用者看的檔名。舊版打包檔仍叫 yt_downloader.exe，更新時兩種都會找。
+APP_EXE_NAME = "影片工作台.exe"
+LEGACY_EXE_NAMES = ("yt_downloader.exe",)
+
 GITHUB_REPO = "lalame888/yt_downloader"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -152,7 +156,15 @@ def download_release_zip(
     return dest_zip
 
 
-def extract_release_root(zip_path: Path, extract_dir: Path, exe_name: str = "yt_downloader.exe") -> Path:
+def _candidate_exe_names(exe_name: str | None = None) -> list[str]:
+    names: list[str] = []
+    for name in (exe_name, APP_EXE_NAME, *LEGACY_EXE_NAMES):
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def extract_release_root(zip_path: Path, extract_dir: Path, exe_name: str | None = None) -> Path:
     """安全解壓更新壓縮包，並回傳包含主程式執行檔的根資料夾。"""
     extract_dir.mkdir(parents=True, exist_ok=True)
     base_resolved = extract_dir.resolve()
@@ -163,12 +175,15 @@ def extract_release_root(zip_path: Path, extract_dir: Path, exe_name: str = "yt_
                 raise RuntimeError(f"更新壓縮檔包含不安全路徑：{member.filename}")
         zf.extractall(extract_dir)
 
-    if (extract_dir / exe_name).is_file():
-        return extract_dir
-    for candidate in sorted(extract_dir.rglob(exe_name)):
-        if candidate.is_file():
-            return candidate.parent
-    raise RuntimeError(f"更新壓縮檔內找不到 {exe_name}，無法自動套用更新。")
+    names = _candidate_exe_names(exe_name)
+    for name in names:
+        if (extract_dir / name).is_file():
+            return extract_dir
+        for candidate in sorted(extract_dir.rglob(name)):
+            if candidate.is_file():
+                return candidate.parent
+    joined = "、".join(names)
+    raise RuntimeError(f"更新壓縮檔內找不到主程式（{joined}），無法自動套用更新。")
 
 
 def _ps_quote(value: str) -> str:
@@ -180,7 +195,7 @@ def build_updater_script(
     target_dir: Path,
     staging_root: Path,
     pid: int,
-    exe_name: str = "yt_downloader.exe",
+    exe_name: str = APP_EXE_NAME,
 ) -> str:
     keep_literal = ", ".join(_ps_quote(name.lower()) for name in _USER_DATA_KEEP)
     return (
@@ -252,7 +267,7 @@ def prepare_and_launch_frozen_update(
         source_dir = extract_release_root(zip_path, extract_dir)
         on_status("正在準備套用更新並重新啟動程式...")
         target_dir = app_install_dir()
-        exe_name = Path(sys.executable).name if is_frozen_app() else "yt_downloader.exe"
+        exe_name = Path(sys.executable).name if is_frozen_app() else APP_EXE_NAME
         script_text = build_updater_script(
             source_dir=source_dir,
             target_dir=target_dir,

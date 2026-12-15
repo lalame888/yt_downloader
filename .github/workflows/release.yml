@@ -85,7 +85,7 @@ jobs:
         run: |
           $zipPath = "release/${{ steps.meta.outputs.zip_name }}"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          Compress-Archive -Path "release/yt_downloader" -DestinationPath $zipPath -CompressionLevel Optimal
+          Compress-Archive -Path "release/影片工作台" -DestinationPath $zipPath -CompressionLevel Optimal
           Get-Item $zipPath | Select-Object Name, Length
 
       - name: Create or update GitHub Release

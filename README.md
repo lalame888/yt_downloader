@@ -1,6 +1,6 @@
 # yt_downloader
 
-版本：`v1.0.2`
+版本：`v1.0.3`
 
 Windows 桌面工具，整合 **影片與直播存檔下載 → 語音轉字幕 → 字幕翻譯／AI 協作 → 字幕燒錄封入** 四步驟完整工作流，並內建登入憑證同步與應用程式自動更新。
 
@@ -69,7 +69,7 @@ Windows 桌面工具，整合 **影片與直播存檔下載 → 語音轉字幕 
 ### 方式一：直接使用打包執行檔（推薦）
 
 1. 至 [GitHub Releases](https://github.com/lalame888/yt_downloader/releases) 下載最新版 `yt_downloader-vX.Y.Z.zip`。
-2. **解壓縮整個資料夾**後執行 `yt_downloader.exe`（請勿單獨移出 `.exe` 執行）。
+2. **解壓縮整個資料夾**後，連點 `影片工作台.exe`（請勿單獨把這個檔案移出資料夾執行）。
 3. 顯示卡程式庫未包進壓縮檔內；首次使用 GPU 語音轉字幕時若缺少程式庫，同意自動安裝後會存放於同資料夾的 `py_packages/`。
 
 ### 方式二：從原始碼安裝與執行
@@ -141,7 +141,7 @@ python yt_downloader.py
 python build_release.py
 ```
 
-產出位置位於 `release/yt_downloader/yt_downloader.exe`（自動附帶 `browser_extension/` 與 Windows 檔案版本資訊）。
+產出位置位於 `release/影片工作台/影片工作台.exe`（自動附帶 `browser_extension/` 與 Windows 檔案版本資訊）。
 
 ### GitHub Actions
 

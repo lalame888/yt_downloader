@@ -1,4 +1,4 @@
-"""把視窗程式打包成 release/yt_downloader/yt_downloader.exe。"""
+"""把視窗程式打包成 release/影片工作台/影片工作台.exe。"""
 
 from __future__ import annotations
 
@@ -8,10 +8,14 @@ import sys
 from pathlib import Path
 
 from media_tools import APP_VERSION
+from updater import APP_EXE_NAME
 
 ROOT = Path(__file__).resolve().parent
-RELEASE_NAME = "yt_downloader"
-DIST = ROOT / "release" / RELEASE_NAME
+# PyInstaller 內部名稱維持英文，完成後再改成使用者看得到的檔名與資料夾。
+BUILD_NAME = "yt_downloader"
+APP_FOLDER_NAME = "影片工作台"
+BUILD_DIR = ROOT / "release" / BUILD_NAME
+DIST = ROOT / "release" / APP_FOLDER_NAME
 VERSION_FILE = ROOT / "build" / "version_info.txt"
 
 
@@ -42,11 +46,11 @@ VSVersionInfo(
       StringTable(
         '040404B0',
         [
-          StringStruct('FileDescription', 'YouTube 下載與字幕工具'),
+          StringStruct('FileDescription', '影片工作台'),
           StringStruct('FileVersion', '{version}'),
-          StringStruct('InternalName', '{RELEASE_NAME}'),
-          StringStruct('OriginalFilename', '{RELEASE_NAME}.exe'),
-          StringStruct('ProductName', '{RELEASE_NAME}'),
+          StringStruct('InternalName', '{BUILD_NAME}'),
+          StringStruct('OriginalFilename', '{APP_EXE_NAME}'),
+          StringStruct('ProductName', '影片工作台'),
           StringStruct('ProductVersion', '{version}'),
         ],
       )
@@ -70,8 +74,9 @@ def main() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
     _run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "pyinstaller"])
     version_file = _write_version_file(APP_VERSION)
-    if DIST.exists():
-        shutil.rmtree(DIST)
+    for folder in (BUILD_DIR, DIST):
+        if folder.exists():
+            shutil.rmtree(folder)
     _run(
         [
             sys.executable,
@@ -81,7 +86,7 @@ def main() -> None:
             "--clean",
             "--windowed",
             "--name",
-            RELEASE_NAME,
+            BUILD_NAME,
             "--version-file",
             str(version_file),
             "--distpath",
@@ -121,9 +126,15 @@ def main() -> None:
             str(ROOT / "yt_downloader.py"),
         ]
     )
-    exe = DIST / f"{RELEASE_NAME}.exe"
-    if not exe.is_file():
-        raise SystemExit(f"打包結束，但找不到 {exe}")
+    built_exe = BUILD_DIR / f"{BUILD_NAME}.exe"
+    if not built_exe.is_file():
+        raise SystemExit(f"打包結束，但找不到 {built_exe}")
+    exe = BUILD_DIR / APP_EXE_NAME
+    built_exe.rename(exe)
+    if DIST.exists():
+        shutil.rmtree(DIST)
+    BUILD_DIR.rename(DIST)
+    exe = DIST / APP_EXE_NAME
     for doc in ("README.md", "CHANGELOG.md"):
         src = ROOT / doc
         if src.is_file():
