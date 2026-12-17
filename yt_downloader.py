@@ -45,6 +45,7 @@ from media_tools import (
     match_video_quality,
     merge_subtitle_files,
     mux_output_stem,
+    safe_output_stem,
     mux_subtitle,
     open_folder,
     subtitle_prefix_info,
@@ -1828,8 +1829,13 @@ class App:
         size = section(form, "成品大小")
         self.mux_size = tk.StringVar(value=dict(BURN_SIZE_CHOICES)["source"])
         choice_chips(size, self.mux_size, [label for _, label in BURN_SIZE_CHOICES]).pack(anchor="w")
-        self.mux_preview = tk.StringVar()
-        self._callout(size, self.mux_preview)
+        name_row = tk.Frame(size, bg=SURFACE)
+        name_row.pack(fill="x", pady=(10, 0))
+        tk.Label(name_row, text="輸出檔名", font=(FONT, 10), bg=SURFACE, fg=TEXT, anchor="w").pack(side="left")
+        self.mux_name = tk.StringVar()
+        self._mux_name_auto = ""
+        Field(name_row, self.mux_name).pack(side="left", fill="x", expand=True, padx=(8, 8))
+        tk.Label(name_row, text=".mp4", font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT).pack(side="left")
 
         self.mux_status, self.mux_log = self._log_box(form)
         self.mux_start, self.mux_stop_btn = self._actions(
@@ -1904,15 +1910,13 @@ class App:
         raw = self.mux_media.get().strip().strip('"')
         srt_raw = self.mux_srt.get().strip().strip('"')
         srt_path = Path(srt_raw) if srt_raw else None
-        if not raw:
-            if srt_path and srt_path.is_file():
-                prefix, _lang_desc = subtitle_prefix_info(srt_path)
-                self.mux_preview.set(f"{prefix}原檔名.mp4")
-            else:
-                self.mux_preview.set("")
+        stem = mux_output_stem(Path(raw), srt_path) if raw else ""
+        current = self.mux_name.get().strip()
+        if current and current != self._mux_name_auto:
             return
-        path = Path(raw)
-        self.mux_preview.set(mux_output_stem(path, srt_path) + ".mp4")
+        self._mux_name_auto = stem
+        if current != stem:
+            self.mux_name.set(stem)
 
     def _choose_subtitle(self):
         selected = filedialog.askopenfilename(initialdir=str(DEFAULT_DOWNLOADS), filetypes=TEXT_TYPES)
@@ -2239,12 +2243,18 @@ class App:
             return
         media = Path(media_raw)
         subtitle = Path(srt_raw)
+        output_stem = safe_output_stem(self.mux_name.get())
+        if not output_stem:
+            messagebox.showwarning("提示", "請填輸出檔名。")
+            return
         size = match_burn_size(self.mux_size.get())
         report = self._report(self.mux_status, self.mux_log)
 
         def worker():
             try:
-                output = mux_subtitle(media, subtitle, report, self.mux_stop, size=size)
+                output = mux_subtitle(
+                    media, subtitle, report, self.mux_stop, size=size, output_stem=output_stem,
+                )
                 self.mux_last = output.parent
                 report(f"完成：{output.name}")
                 self._finish_ok("完成", "已儲存：\n" + str(output))

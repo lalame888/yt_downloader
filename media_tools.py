@@ -2953,7 +2953,6 @@ def transcribe_cohere_file(
         _check_stop(stop_event)
         _emit(on_progress, "開始辨識。長影片會很久，畫面會跟著目前時間更新。")
         pos = 0.0
-        last_minute = -1
         steps = 0
         while duration - pos > 0.05:
             _check_stop(stop_event)
@@ -2963,13 +2962,11 @@ def transcribe_cohere_file(
             steps += 1
             if steps > 100000:
                 raise RuntimeError("聲音切片沒有前進。")
-            minute = int(pos // 60)
             _emit(
                 on_progress,
                 f"辨識 {format_ts(pos)[:8]} / {format_ts(duration)[:8]}",
-                minute != last_minute,
+                False,
             )
-            last_minute = minute
             samples = _read_wav_slice(wav_path, pos, end)
             if samples.size == 0 or float(np.max(np.abs(samples))) < 0.01:
                 pos = end
@@ -3610,6 +3607,15 @@ def subtitle_prefix_info(subtitle: Path | str | None) -> tuple[str, str]:
     return _BURNED_PREFIX, ""
 
 
+def safe_output_stem(text: str) -> str:
+    """使用者輸入的輸出主檔名。去掉 .mp4 與 Windows 不能用的字元。"""
+    stem = (text or "").strip().strip('"')
+    if stem.lower().endswith(".mp4"):
+        stem = stem[:-4].rstrip()
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", stem).strip().rstrip(". ")
+    return stem
+
+
 def mux_output_stem(media: Path, subtitle: Path | str | None = None) -> str:
     stem = Path(media).stem
     if stem.endswith(_BURNED_SUFFIX):
@@ -3983,6 +3989,7 @@ def mux_subtitle(
     on_progress,
     stop_event: threading.Event | None = None,
     size: str = "source",
+    output_stem: str | None = None,
 ) -> Path:
     media = Path(media)
     subtitle = Path(subtitle)
@@ -3997,7 +4004,10 @@ def mux_subtitle(
     prefix, lang_desc = subtitle_prefix_info(subtitle)
     if lang_desc:
         _emit(on_progress, f"偵測字幕語言：{lang_desc}，檔名前綴使用 {prefix}")
-    dest = media.with_name(mux_output_stem(media, subtitle) + ".mp4")
+    stem = safe_output_stem(output_stem or "") or mux_output_stem(media, subtitle)
+    dest = media.with_name(stem + ".mp4")
+    if dest.resolve() == media.resolve():
+        raise RuntimeError("輸出檔名和來源檔相同，請改一個名字。")
     work = dest.with_name(dest.stem + ".part.mp4")
     srt_path = dest.with_name(dest.stem + ".tmp.srt")
     log_path = dest.with_name(dest.stem + ".ffmpeg.log")
