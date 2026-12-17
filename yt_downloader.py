@@ -1727,10 +1727,10 @@ class App:
         flags = tk.Frame(options, bg=SURFACE)
         flags.pack(anchor="w", pady=(8, 0))
         self.reuse_mp3 = tk.BooleanVar(value=True)
-        self.skip_srt = tk.BooleanVar(value=False)
+        self.overwrite_srt = tk.BooleanVar(value=False)
         self.transcribe_clean = tk.BooleanVar(value=False)
         ttk.Checkbutton(flags, text="已有 MP3 就直接用", variable=self.reuse_mp3).pack(side="left", padx=(0, 16))
-        ttk.Checkbutton(flags, text="已有字幕就略過", variable=self.skip_srt).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(flags, text="覆蓋產出字幕", variable=self.overwrite_srt).pack(side="left", padx=(0, 16))
         self.transcribe_clean_btn = ttk.Checkbutton(
             flags, text="去除口語贅詞", variable=self.transcribe_clean,
         )
@@ -2187,7 +2187,7 @@ class App:
             return
         prompt = self.whisper_prompt.get()
         reuse_mp3 = bool(self.reuse_mp3.get())
-        skip_srt = bool(self.skip_srt.get())
+        overwrite_srt = bool(self.overwrite_srt.get())
         transcript_mode = "clean" if self.transcribe_clean.get() and is_cohere_transcribe(model_size) else "verbatim"
         report = self._report(self.whisper_status, self.whisper_log)
 
@@ -2197,7 +2197,7 @@ class App:
                 if not ok:
                     return
                 srt_path = transcribe_source(
-                    source, is_url, base, language, model_size, prompt, reuse_mp3, skip_srt, report, self.whisper_stop,
+                    source, is_url, base, language, model_size, prompt, reuse_mp3, overwrite_srt, report, self.whisper_stop,
                     skip_env_check=True,
                     transcript_mode=transcript_mode,
                     force_cpu=force_cpu,

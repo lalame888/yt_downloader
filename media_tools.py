@@ -41,9 +41,27 @@ _TRANSCRIBE_REPOS = {
 _TRANSCRIBE_LANGS = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
 _SLICE_MAX = 30.0
 _SLICE_ONE_SHOT = 32.0
+# 下一段重聽上一段最後 1 秒，避免一句話正好被切在兩段中間。
+_SLICE_OVERLAP = 1.0
+# Transcribe 的字級時間貼著音節，句首、句尾各補一點。空隙不夠時按比例分配，不蓋到下一句。
+_TRANSCRIBE_LEAD = 0.25
+_TRANSCRIBE_TAIL = 1.0
 _STICK_BEFORE = set(",.;:!?)]}，。、；：！？）】」』％%")
 _STICK_AFTER = set("([{（【「『")
 _SENTENCE_END = ("。", "！", "？", "!", "?", "…")
+# 36 字是上限。滿了就往回找語氣斷點，不要把這一行寫滿才切。
+_CUE_MAX_CHARS_CJK = 36
+_CUE_MAX_CHARS_LATIN = 90
+_CUE_CHAR_OVERFLOW = 12
+_CUE_MIN_CLAUSE = 8
+_FRAGMENT_GAP = 0.35
+_SMALL_KANA = set("っッぁぃぅぇぉゃゅょゎァィゥェォャュョヮ")
+_CLAUSE_SUFFIXES = ("けれども", "けれど", "けども", "けど", "から", "ので", "のに", "たら", "なら", "ても", "では", "とか")
+_BACKCHANNELS = {
+    "うん", "ええ", "ああ", "あっ", "あー", "へえ", "へー", "へ", "おー", "おお", "おっ",
+    "そう", "はい", "いや", "えっ", "えー", "うーん", "ふむ", "ほう", "わあ", "わー",
+    "なるほど", "オッケー", "ok", "OK",
+}
 _cohere_lock = threading.Lock()
 _cohere_loaded: dict = {}
 
@@ -132,6 +150,38 @@ def match_code(text: str, pairs: list[tuple[str, str]], *, allow_custom: bool = 
     if allow_custom and _LANG_CODE.fullmatch(raw):
         return raw
     return None
+
+
+def model_file_tag(model_size: str) -> str:
+    """字幕檔名前綴用的模型短名，對應畫面上的選項。"""
+    raw = (model_size or "").strip().strip('"')
+    for code, label in WHISPER_MODELS:
+        if raw == code or raw == label:
+            short = label.split("（", 1)[0].strip()
+            return short or code
+    name = Path(raw).name or raw
+    return name or "model"
+
+
+def subtitle_output_name(stem: str, model_size: str) -> str:
+    tag = model_file_tag(model_size)
+    prefix = f"【{tag}】"
+    base = (stem or "").strip()
+    if base.startswith(prefix):
+        return f"{base}.srt"
+    return f"{prefix}{base}.srt"
+
+
+def available_subtitle_path(path: Path, overwrite: bool) -> Path:
+    """同名字幕已存在時，預設改存成檔名(1).srt、檔名(2).srt。勾選覆蓋才沿用原檔名。"""
+    if overwrite or not path.exists():
+        return path
+    index = 1
+    while True:
+        candidate = path.with_name(f"{path.stem}({index}){path.suffix}")
+        if not candidate.exists():
+            return candidate
+        index += 1
 
 
 def match_model(text: str) -> str | None:
@@ -2625,6 +2675,123 @@ def _is_only_punct(text: str) -> bool:
     return True
 
 
+def _hiragana_token(text: str) -> bool:
+    if not text:
+        return False
+    saw = False
+    for char in text:
+        if char in "ー〜～":
+            continue
+        code = ord(char)
+        if 0x3040 <= code <= 0x309F:
+            saw = True
+            continue
+        return False
+    return saw
+
+
+def _katakana_char(char: str) -> bool:
+    code = ord(char)
+    return 0x30A0 <= code <= 0x30FF or char == "ー"
+
+
+def _cjk_ideograph(char: str) -> bool:
+    code = ord(char)
+    return 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF
+
+
+def _token_continues(previous: str, nxt: str) -> bool:
+    """下一個詞還黏在上一個詞上。字數滿了也不要從這裡切開。"""
+    prev = previous.strip()
+    cur = nxt.strip()
+    if not prev or not cur or _is_only_punct(prev) or _is_only_punct(cur):
+        return False
+    if cur[0] in _SMALL_KANA:
+        return True
+    if _katakana_char(prev[-1]) and _katakana_char(cur[0]) and len(cur) <= _CUE_CHAR_OVERFLOW:
+        return True
+    last = prev[-1]
+    last_code = ord(last)
+    if _hiragana_token(cur) and len(cur) <= 8 and (
+        _cjk_ideograph(last) or _katakana_char(last) or 0x3040 <= last_code <= 0x309F
+    ):
+        return True
+    return False
+
+
+def _ends_clause(token: str) -> bool:
+    text = token.strip()
+    if not text or _is_only_punct(text):
+        return False
+    if text[-1] in _SENTENCE_END or text.endswith(("、", "，", ",")):
+        return True
+    if text.endswith(("ってる", "てる", "てた", "ていた", "でいる", "でいた")):
+        return False
+    if text.endswith(_CLAUSE_SUFFIXES):
+        return True
+    return text.endswith("て") or text.endswith("で")
+
+
+def _is_backchannel(text: str) -> bool:
+    cleaned = text.strip().strip("。！？!?…、，. ")
+    if cleaned in _BACKCHANNELS or cleaned.lower() in _BACKCHANNELS:
+        return True
+    core = cleaned.replace("ー", "").replace("〜", "").replace("～", "")
+    return bool(core) and len(core) <= 6 and set(core) <= set("あいうえおんっ")
+
+
+def _clause_split(tokens: list[tuple[str, float | None, float | None]], max_chars: int, cjk: bool) -> int | None:
+    """往回找最後一個語氣斷點。回傳要先送出的詞數。"""
+    best: int | None = None
+    for index in range(1, len(tokens)):
+        if not _ends_clause(tokens[index - 1][0]):
+            continue
+        left = _join_tokens([item[0] for item in tokens[:index]], cjk)
+        if _CUE_MIN_CLAUSE <= len(left) <= max_chars:
+            best = index
+    return best
+
+
+def _peel_continuation(tokens: list[tuple[str, float | None, float | None]], nxt: str) -> int:
+    """還黏在下一個詞上的部分留到下一句。0 代表整段都分不開。"""
+    index = len(tokens)
+    current = nxt
+    while index > 0 and _token_continues(tokens[index - 1][0], current):
+        current = tokens[index - 1][0]
+        index -= 1
+    return index
+
+
+def _dangling_kana(token: str, nxt: str) -> bool:
+    text = token.strip()
+    cur = nxt.strip()
+    if len(text) != 1 or not cur or _is_backchannel(text):
+        return False
+    kana = _katakana_char(text) or 0x3040 <= ord(text) <= 0x309F
+    nxt_kana = _katakana_char(cur[0]) or 0x3040 <= ord(cur[0]) <= 0x309F or cur[0] in _SMALL_KANA
+    return kana and nxt_kana
+
+
+def _split_overflow(
+    tokens: list[tuple[str, float | None, float | None]],
+    nxt: str,
+    max_chars: int,
+    cjk: bool,
+    force: bool,
+) -> int:
+    clause = _clause_split(tokens, max_chars, cjk)
+    if clause:
+        return clause
+    peel = _peel_continuation(tokens, nxt)
+    if 0 < peel < len(tokens):
+        return peel
+    if peel == 0 and not force:
+        return 0
+    if len(tokens) >= 2 and _dangling_kana(tokens[-1][0], nxt):
+        return len(tokens) - 1
+    return len(tokens)
+
+
 def _ordered_words(result: dict) -> list[dict]:
     chunks = [item for item in (result.get("chunks") or []) if isinstance(item, dict)]
     extras = [item for item in (result.get("unaligned_words") or []) if isinstance(item, dict)]
@@ -2654,20 +2821,21 @@ def _ordered_words(result: dict) -> list[dict]:
 def _cues_from_words(words: list[dict], offset: float, language: str | None) -> list[Cue]:
     sample = "".join(str(word.get("text") or "") for word in words)
     cjk = _use_cjk_join(language, sample)
-    max_chars = 36 if cjk else 90
+    max_chars = _CUE_MAX_CHARS_CJK if cjk else _CUE_MAX_CHARS_LATIN
     cues: list[Cue] = []
-    buf_text: list[str] = []
-    buf_start: float | None = None
-    buf_end: float | None = None
+    buf: list[tuple[str, float | None, float | None]] = []
 
-    def flush() -> None:
-        nonlocal buf_text, buf_start, buf_end
-        text = _join_tokens(buf_text, cjk)
-        start = buf_start
-        end = buf_end
-        buf_text = []
-        buf_start = None
-        buf_end = None
+    def flush(count: int | None = None) -> None:
+        nonlocal buf
+        if count is None:
+            count = len(buf)
+        chunk = buf[:count]
+        buf = buf[count:]
+        if not chunk:
+            return
+        text = _join_tokens([item[0] for item in chunk], cjk)
+        start = next((item[1] for item in chunk if item[1] is not None), None)
+        end = next((item[2] for item in reversed(chunk) if item[2] is not None), None)
         if not text:
             return
         if start is None:
@@ -2697,29 +2865,42 @@ def _cues_from_words(words: list[dict], offset: float, language: str | None) -> 
                 if end < start:
                     end = start
                 span = (start, end)
-        if buf_text:
+        if buf:
+            buf_end = next((item[2] for item in reversed(buf) if item[2] is not None), None)
+            buf_start = next((item[1] for item in buf if item[1] is not None), None)
             gap = span[0] - buf_end if span and buf_end is not None else 0.0
             duration = span[1] - buf_start if span and buf_start is not None else 0.0
-            prospective = _join_tokens(buf_text + [text], cjk)
-            should_break = False
+            pieces = [item[0] for item in buf]
+            prospective = _join_tokens(pieces + [text], cjk)
+            hard = False
             if span and buf_end is not None and gap >= 0.8:
-                should_break = True
-            if duration >= 7.0:
-                should_break = True
-            if len(prospective) > max_chars:
-                should_break = True
-            if _ends_sentence(buf_text[-1]) and not _is_only_punct(_join_tokens(buf_text, cjk)):
-                should_break = True
-            if should_break:
+                hard = True
+            if _ends_sentence(buf[-1][0]) and not _is_only_punct(_join_tokens(pieces, cjk)):
+                hard = True
+            over_time = duration >= 7.0
+            over_chars = len(prospective) > max_chars
+            if (
+                over_chars
+                and cjk
+                and _token_continues(buf[-1][0], text)
+                and len(prospective) <= max_chars + _CUE_CHAR_OVERFLOW
+                and not hard
+                and not over_time
+            ):
+                over_chars = False
+            if hard:
                 flush()
-        buf_text.append(text)
-        if span:
-            if buf_start is None:
-                buf_start = span[0]
-            buf_end = span[1]
-        elif buf_start is None:
-            buf_start = 0.0
-            buf_end = 0.2
+            elif over_chars or over_time:
+                split = _split_overflow(buf, text, max_chars, cjk, force=over_time)
+                if split <= 0:
+                    pass
+                elif split >= len(buf):
+                    flush()
+                else:
+                    flush(split)
+        start_t = span[0] if span else None
+        end_t = span[1] if span else None
+        buf.append((text, start_t, end_t))
     flush()
     return cues
 
@@ -2985,6 +3166,153 @@ def _cues_for_slice(processor, outputs, moved, language: str | None, start: floa
     return _fallback_cue([transcript] if transcript else texts, start, end, language)
 
 
+def _pad_transcribe_cues(cues: list[Cue], duration: float) -> list[Cue]:
+    """只給 Transcribe 系列。Whisper 的段落時間本來就偏長，不要套用。"""
+    if not cues:
+        return []
+    lead_max = _TRANSCRIBE_LEAD
+    tail_max = _TRANSCRIBE_TAIL
+    share = lead_max + tail_max
+    raw = [(max(0.0, cue.start), max(cue.start, cue.end)) for cue in cues]
+    padded: list[Cue] = []
+    last = len(cues) - 1
+    for index, cue in enumerate(cues):
+        start, end = raw[index]
+        if index == 0:
+            lead = min(lead_max, start)
+        else:
+            gap = start - raw[index - 1][1]
+            if gap >= share:
+                lead = lead_max
+            elif gap <= 0:
+                lead = 0.0
+            else:
+                lead = gap * lead_max / share
+        if index == last:
+            room = max(0.0, duration - end) if duration > 0 else tail_max
+            tail = min(tail_max, room)
+        else:
+            gap = raw[index + 1][0] - end
+            if gap >= share:
+                tail = tail_max
+            elif gap <= 0:
+                tail = 0.0
+            else:
+                tail = gap * tail_max / share
+        new_start = max(0.0, start - lead)
+        if padded and new_start < padded[-1].end:
+            new_start = padded[-1].end
+        new_end = end + tail
+        if duration > 0:
+            new_end = min(new_end, duration)
+        if new_end <= new_start:
+            new_end = new_start + 0.2
+            if duration > new_start:
+                new_end = min(new_end, duration)
+        padded.append(Cue(new_start, new_end, cue.text, cue.translated))
+    return padded
+
+
+def _append_joined_text(base: str, extra: str) -> str:
+    if _use_cjk_join(None, base + extra):
+        return base + extra
+    if base[-1:] in _STICK_AFTER or extra[:1] in _STICK_BEFORE:
+        return base + extra
+    return f"{base} {extra}"
+
+
+def _is_fragment_tail(previous: str, nxt: str) -> bool:
+    """被字數切開的詞尾。應聲和獨立短句不要併。"""
+    cur = nxt.strip()
+    if not cur or _is_backchannel(cur) or _is_backchannel(previous):
+        return False
+    # 下一段重聽時，新句子會連同上一個字一起出現，不要再黏一次。
+    if cur[0] not in _SMALL_KANA and previous.endswith(cur[0]):
+        return False
+    if _is_only_punct(cur):
+        return True
+    if not _token_continues(previous, cur):
+        return False
+    if cur[0] in _SMALL_KANA:
+        return True
+    return len(cur) <= 4
+
+
+def _merge_fragment_tails(cues: list[Cue]) -> None:
+    if len(cues) < 2:
+        return
+    merged: list[Cue] = [cues[0]]
+    for cue in cues[1:]:
+        prev = merged[-1]
+        gap = cue.start - prev.end
+        if gap <= _FRAGMENT_GAP and _is_fragment_tail(prev.text, cue.text):
+            prev.text = _append_joined_text(prev.text, cue.text.strip())
+            prev.end = max(prev.end, cue.end)
+            continue
+        merged.append(cue)
+    cues[:] = merged
+
+
+def _separate_cues(cues: list[Cue]) -> None:
+    for index, cue in enumerate(cues):
+        if index and cue.start < cues[index - 1].end:
+            cue.start = cues[index - 1].end
+        if cue.end <= cue.start:
+            cue.end = cue.start + 0.2
+
+
+def _absorb_slice(
+    cues: list[Cue],
+    hold: list[Cue],
+    new_cues: list[Cue],
+    overlap_start: float,
+    slice_end: float,
+    is_last: bool,
+) -> None:
+    """用下一段重聽的結果換掉上一段最後 1 秒裡還沒定案的句子。"""
+    incoming: list[Cue] = []
+    for cue in new_cues:
+        text = cue.text.strip()
+        if not text or cue.end <= overlap_start + 0.05:
+            continue
+        cue.text = text
+        if slice_end > 0 and cue.end > slice_end:
+            cue.end = slice_end
+        incoming.append(cue)
+    if hold:
+        first = incoming[0].start if incoming else slice_end
+        kept: list[Cue] = []
+        for cue in hold:
+            # 這句在重聽區間之前就開始，新的一段不會再聽到它的開頭。
+            if cue.start < overlap_start - 0.05 and cue.start < first:
+                if cue.end > first:
+                    cue.end = first
+                if cue.end > cue.start:
+                    kept.append(cue)
+                continue
+            if cue.end <= first + 0.05:
+                kept.append(cue)
+        cues.extend(kept)
+        hold.clear()
+    if is_last:
+        cues.extend(incoming)
+        return
+    cutoff = max(overlap_start, slice_end - _SLICE_OVERLAP)
+    for cue in incoming:
+        if cue.end <= cutoff + 0.05:
+            cues.append(cue)
+        else:
+            hold.append(cue)
+
+
+def _prepare_transcribe_cues(cues: list[Cue], hold: list[Cue], duration: float) -> list[Cue]:
+    combined = [Cue(cue.start, cue.end, cue.text, cue.translated) for cue in [*cues, *hold]]
+    _separate_cues(combined)
+    _merge_fragment_tails(combined)
+    _separate_cues(combined)
+    return _pad_transcribe_cues(combined, duration)
+
+
 def _append_cues(cues: list[Cue], new_cues: list[Cue], limit: float) -> None:
     for cue in new_cues:
         text = cue.text.strip()
@@ -3029,6 +3357,8 @@ def transcribe_cohere_file(
 
     wav_path = srt_path.with_name(srt_path.stem + ".16k.tmp.wav")
     cues: list[Cue] = []
+    hold: list[Cue] = []
+    duration = 0.0
     try:
         _render_transcribe_wav(audio_path, wav_path, on_progress, stop_event)
         duration = _wav_duration(wav_path)
@@ -3041,7 +3371,7 @@ def transcribe_cohere_file(
         while duration - pos > 0.05:
             _check_stop(stop_event)
             end = _slice_end(pos, duration, lambda start, stop: _quietest_time(wav_path, start, stop))
-            if end <= pos:
+            if end <= pos + 0.05:
                 break
             steps += 1
             if steps > 100000:
@@ -3052,7 +3382,10 @@ def transcribe_cohere_file(
                 False,
             )
             samples = _read_wav_slice(wav_path, pos, end)
+            is_last = end >= duration - 0.05
             if samples.size == 0 or float(np.max(np.abs(samples))) < 0.01:
+                cues.extend(hold)
+                hold.clear()
                 pos = end
                 continue
             retried = False
@@ -3079,19 +3412,30 @@ def transcribe_cohere_file(
                     _emit(on_progress, "顯示卡記憶體不足，這段改用 CPU 繼續。")
                     inputs = outputs = moved = model = processor = None
                     model, processor, device = _load_cohere(repo, on_progress, prefer_cuda=False)
-            _append_cues(cues, new_cues, end)
+            _absorb_slice(cues, hold, new_cues, pos, end, is_last)
+            _separate_cues(cues)
+            shown = [*cues, *hold]
             for cue in new_cues:
                 _emit(on_progress, f"{format_ts(cue.end)}  {cue.text}", False)
-            if cues and (len(cues) == 1 or len(cues) % 20 == 0):
-                write_srt(srt_path, cues)
-                _emit(on_progress, f"已寫入 {len(cues)} 句到 {srt_path.name}")
-            pos = end
+            if shown and (len(shown) == 1 or len(shown) % 20 == 0):
+                write_srt(srt_path, _prepare_transcribe_cues(cues, hold, duration))
+                _emit(on_progress, f"已寫入 {len(shown)} 句到 {srt_path.name}")
+            if is_last:
+                break
+            nxt = end - _SLICE_OVERLAP
+            if nxt < pos + 1.0:
+                nxt = min(duration, pos + 1.0)
+            pos = nxt
+        if hold:
+            cues.extend(hold)
+            hold.clear()
+            _separate_cues(cues)
     except JobStopped:
-        raise JobStopped("已停止", srt_path if cues else None) from None
+        raise JobStopped("已停止", srt_path if cues or hold else None) from None
     finally:
         wav_path.unlink(missing_ok=True)
-        if cues:
-            write_srt(srt_path, cues)
+        if cues or hold:
+            write_srt(srt_path, _prepare_transcribe_cues(cues, hold, duration))
     if not cues:
         raise RuntimeError("沒有辨識到任何文字。")
     _emit(on_progress, f"字幕完成：{srt_path}")
@@ -3118,7 +3462,7 @@ def transcribe_source(
     model_size: str,
     initial_prompt: str,
     reuse_mp3: bool,
-    skip_existing: bool,
+    overwrite: bool,
     on_progress,
     stop_event: threading.Event | None = None,
     *,
@@ -3138,11 +3482,6 @@ def transcribe_source(
         _check_stop(stop_event)
         probed = probe_video(source.strip())
         title = probed.title
-        folder = _output_folder(base_dir, title)
-        srt_path = folder / f"{title}.srt"
-        if skip_existing and srt_path.exists() and srt_path.stat().st_size > 0:
-            _emit(on_progress, f"字幕已存在，略過：{srt_path}")
-            return srt_path
         result = download_media(
             source.strip(),
             base_dir,
@@ -3161,17 +3500,19 @@ def transcribe_source(
         if result.mp3 is None:
             raise RuntimeError("沒有取得 MP3，無法辨識。")
         audio = result.mp3
-        srt_path = result.folder / f"{result.title}.srt"
+        srt_path = result.folder / subtitle_output_name(result.title, model_size)
     else:
         audio = Path(source.strip().strip('"'))
         if not audio.exists():
             raise RuntimeError(f"找不到檔案：{audio}")
         folder = output_dir_for_local(base_dir, audio)
-        srt_path = folder / f"{audio.stem}.srt"
+        srt_path = folder / subtitle_output_name(audio.stem, model_size)
         _emit(on_progress, f"輸出資料夾：{folder}")
-        if skip_existing and srt_path.exists() and srt_path.stat().st_size > 0:
-            _emit(on_progress, f"字幕已存在，略過：{srt_path}")
-            return srt_path
+
+    chosen = available_subtitle_path(srt_path, overwrite)
+    if chosen != srt_path:
+        _emit(on_progress, f"同名字幕已存在，改存成 {chosen.name}")
+    srt_path = chosen
 
     if is_cohere_transcribe(model_size):
         if initial_prompt.strip():
