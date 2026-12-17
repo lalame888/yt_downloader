@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from auth_sync import (
     SITE_TWITCASTING,
+    SITE_X,
     SITE_YOUTUBE,
     SYNC_PORT,
     AuthRecord,
@@ -852,6 +853,7 @@ AUTH_SITE_CHOICES = [
     ("auto", "自動判斷"),
     (SITE_TWITCASTING, "TwitCasting"),
     (SITE_YOUTUBE, "YouTube"),
+    (SITE_X, "X"),
 ]
 
 
@@ -1654,7 +1656,11 @@ class App:
         return False
 
     def _build_download(self, page, form, scroll):
-        source = section(form, "影片網址")
+        source = section(
+            form,
+            "影片網址",
+            "支援 YouTube、TwitCasting 直播存檔，以及 X（Twitter）直播與回放。X 請貼 https://x.com/i/broadcasts/編號。",
+        )
         self.dl_url = tk.StringVar()
         self._entry_row(source, self.dl_url, "貼上網址", self._paste(self.dl_url), font=("Consolas", 11))
         login_row = tk.Frame(source, bg=SURFACE)

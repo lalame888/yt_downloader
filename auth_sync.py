@@ -16,30 +16,35 @@ from urllib.parse import urlparse
 
 SITE_YOUTUBE = "youtube"
 SITE_TWITCASTING = "twitcasting"
+SITE_X = "x"
 SITE_OTHER = "other"
 
-SUPPORTED_AUTH_SITES = (SITE_TWITCASTING, SITE_YOUTUBE)
+SUPPORTED_AUTH_SITES = (SITE_TWITCASTING, SITE_YOUTUBE, SITE_X)
 
 SITE_LABELS = {
     SITE_YOUTUBE: "YouTube",
     SITE_TWITCASTING: "TwitCasting",
+    SITE_X: "X",
     SITE_OTHER: "網站",
 }
 
 SITE_COOKIE_DOMAINS = {
     SITE_YOUTUBE: ("youtube.com", "google.com", "youtu.be"),
     SITE_TWITCASTING: ("twitcasting.tv",),
+    SITE_X: ("x.com", "twitter.com"),
 }
 
 _DEFAULT_COOKIE_DOMAIN = {
     SITE_YOUTUBE: ".youtube.com",
     SITE_TWITCASTING: ".twitcasting.tv",
+    SITE_X: ".x.com",
 }
 
 _YOUTUBE_LOGIN_COOKIES = {
     "SID", "HSID", "SSID", "SAPISID", "APISID", "LOGIN_INFO", "__Secure-1PSID", "__Secure-3PSID",
 }
 _TWITCASTING_LOGIN_COOKIES = {"tc_ss", "tc_id", "tc_u", "tc_sid", "PHPSESSID"}
+_X_LOGIN_COOKIES = {"auth_token", "ct0"}
 _TWITCASTING_NON_LOGIN_COOKIES = {
     "mfadid", "did", "hl", "lang", "locale", "_ga", "_gid", "_gat", "_fbp", "_gcl_au", "cf_clearance",
 }
@@ -101,6 +106,13 @@ def detect_site_from_url(url: str) -> str:
     if host == "twitcasting.tv" or host.endswith(".twitcasting.tv"):
         return SITE_TWITCASTING
     if (
+        host in {"x.com", "twitter.com", "t.co"}
+        or host.endswith(".x.com")
+        or host.endswith(".twitter.com")
+        or host.endswith(".t.co")
+    ):
+        return SITE_X
+    if (
         host in {"youtube.com", "youtu.be", "youtube-nocookie.com"}
         or host.endswith(".youtube.com")
         or host.endswith(".youtu.be")
@@ -144,7 +156,41 @@ def has_site_login(cookies: list[dict], site: str) -> bool:
             if not _is_twitcasting_non_login_cookie(name):
                 extra_non_tracking += 1
         return extra_non_tracking >= 1
+    if site == SITE_X:
+        found: set[str] = set()
+        for item in cookies:
+            domain = str(item.get("domain") or "")
+            if not cookie_matches_site(domain, SITE_X):
+                continue
+            name = str(item.get("name") or "")
+            if name in _X_LOGIN_COOKIES and item.get("value"):
+                found.add(name)
+        return _X_LOGIN_COOKIES <= found
     return bool(cookies)
+
+
+def _normalize_x_cookies(cookies: list[dict]) -> list[dict]:
+    """把 x.com / twitter.com 的登入 Cookie 統一寫成 .x.com，yt-dlp 呼叫 api.x.com 才帶得上。"""
+    ranked: dict[tuple[str, str], tuple[int, dict]] = {}
+    for item in cookies:
+        if not isinstance(item, dict):
+            continue
+        domain = str(item.get("domain") or "").strip().lower().lstrip(".")
+        on_x = domain == "x.com" or domain.endswith(".x.com")
+        on_twitter = domain == "twitter.com" or domain.endswith(".twitter.com")
+        if not on_x and not on_twitter:
+            continue
+        name = str(item.get("name") or "")
+        if not name:
+            continue
+        copied = dict(item)
+        copied["domain"] = ".x.com"
+        key = (name, str(item.get("path") or "/"))
+        rank = 2 if on_x else 1
+        current = ranked.get(key)
+        if current is None or rank > current[0]:
+            ranked[key] = (rank, copied)
+    return [pair[1] for pair in ranked.values()]
 
 
 @dataclass
@@ -281,6 +327,8 @@ def save_site_cookies(site: str, cookies: list[dict], source: str) -> AuthRecord
         and cookie_matches_site(str(item.get("domain") or ""), site)
         and str(item.get("name") or "")
     ]
+    if site == SITE_X:
+        filtered = _normalize_x_cookies(filtered)
     if not filtered:
         raise RuntimeError(f"找不到任何 {site_label(site)} 的 Cookie，請確認已在瀏覽器登入 {site_label(site)}。")
     if not has_site_login(filtered, site):
@@ -390,7 +438,7 @@ def import_from_cookie_file(
     if not saved:
         if errors:
             raise RuntimeError(errors[0])
-        raise RuntimeError("這份 cookies 檔裡找不到 TwitCasting 或 YouTube 的登入資料。")
+        raise RuntimeError("這份 cookies 檔裡找不到 TwitCasting、YouTube 或 X 的登入資料。")
     return saved
 
 
@@ -457,7 +505,7 @@ def find_latest_downloads_cookie_file(site_hint: str = "auto") -> Path | None:
 def import_latest_from_downloads(site_hint: str = "auto") -> tuple[Path, list[AuthRecord]]:
     found = find_latest_downloads_cookie_file(site_hint=site_hint)
     if found is None:
-        target_name = site_label(site_hint) if site_hint in SUPPORTED_AUTH_SITES else "TwitCasting 或 YouTube"
+        target_name = site_label(site_hint) if site_hint in SUPPORTED_AUTH_SITES else "TwitCasting、YouTube 或 X"
         raise RuntimeError(
             f"在「下載」資料夾找不到包含 {target_name} 登入資料的 cookies.txt。\n"
             f"（掃描路徑：{get_windows_downloads_dir()}）"
@@ -526,6 +574,8 @@ def _detect_site_from_curl_text(raw: str, parsed_cookies: list[dict]) -> str:
     names = {item["name"] for item in parsed_cookies}
     if names & _TWITCASTING_LOGIN_COOKIES:
         return SITE_TWITCASTING
+    if "auth_token" in names or _X_LOGIN_COOKIES <= names:
+        return SITE_X
     if names & _YOUTUBE_LOGIN_COOKIES:
         return SITE_YOUTUBE
     return SITE_OTHER
@@ -561,7 +611,7 @@ def import_from_curl_text(text: str, site_hint: str = "auto") -> AuthRecord:
     site = site_hint if site_hint in SUPPORTED_AUTH_SITES else _detect_site_from_curl_text(raw, probe_items)
     if site not in SUPPORTED_AUTH_SITES:
         raise RuntimeError(
-            "無法自動判斷這份 Cookie 屬於哪個網站。請先在上方「目標網站」選擇 TwitCasting 或 YouTube 後再按匯入。"
+            "無法自動判斷這份 Cookie 屬於哪個網站。請先在上方「目標網站」選擇 TwitCasting、YouTube 或 X 後再按匯入。"
         )
 
     domain = _DEFAULT_COOKIE_DOMAIN[site]

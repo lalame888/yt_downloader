@@ -254,31 +254,29 @@ def media_basename(title: str, upload_date: str, channel: str) -> str:
 
 SITE_YOUTUBE = "youtube"
 SITE_TWITCASTING = "twitcasting"
+SITE_X = "x"
 SITE_OTHER = "other"
 
 _SITE_LABELS = {
     SITE_YOUTUBE: "YouTube",
     SITE_TWITCASTING: "TwitCasting",
+    SITE_X: "X",
     SITE_OTHER: "網站",
 }
 _SITE_COOKIE_DOMAINS = {
     SITE_YOUTUBE: ("youtube.com", "google.com", "youtu.be"),
     SITE_TWITCASTING: ("twitcasting.tv",),
+    SITE_X: ("x.com", "twitter.com"),
 }
 _TWITCASTING_LOGIN_COOKIE_NAMES = {"tc_ss", "tc_id", "tc_u"}
 
 
 def detect_source_site(url: str) -> str:
-    host = (urlparse((url or "").strip()).hostname or "").lower()
-    if host == "twitcasting.tv" or host.endswith(".twitcasting.tv"):
-        return SITE_TWITCASTING
-    if (
-        host in {"youtube.com", "youtu.be", "youtube-nocookie.com"}
-        or host.endswith(".youtube.com")
-        or host.endswith(".youtu.be")
-        or host.endswith(".youtube-nocookie.com")
-    ):
-        return SITE_YOUTUBE
+    from auth_sync import detect_site_from_url
+
+    site = detect_site_from_url(url)
+    if site in {SITE_YOUTUBE, SITE_TWITCASTING, SITE_X}:
+        return site
     return SITE_OTHER
 
 
@@ -308,12 +306,40 @@ def _validate_twitcasting_url(url: str) -> None:
         )
 
 
+def _validate_x_url(url: str) -> None:
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host in {"t.co", "www.t.co"} or host.endswith(".t.co"):
+        return
+    parts = [part for part in parsed.path.split("/") if part]
+    lowered = [part.lower() for part in parts]
+    if "spaces" in lowered[:3]:
+        raise RuntimeError(
+            "這是 X 的音訊 Space。目前只支援 X 影片直播與直播回放，請貼上 https://x.com/i/broadcasts/編號。"
+        )
+    if len(lowered) >= 3 and lowered[0] == "i" and lowered[1] == "broadcasts" and re.fullmatch(r"\w+", parts[2] or ""):
+        return
+    if len(lowered) >= 3 and lowered[0] == "i" and lowered[1] == "events" and parts[2].isdigit():
+        return
+    if len(lowered) >= 3 and lowered[1] in {"status", "statuses"} and parts[2].isdigit():
+        return
+    if len(lowered) >= 2 and lowered[0] in {"status", "statuses"} and parts[1].isdigit():
+        return
+    if len(lowered) >= 4 and lowered[0] == "i" and lowered[1] == "web" and lowered[2] == "status" and parts[3].isdigit():
+        return
+    raise RuntimeError(
+        "不支援這個 X 網址。請貼上單場直播或回放（例如 https://x.com/i/broadcasts/編號），"
+        "或含有這場直播的貼文網址。"
+    )
+
+
 @dataclass
 class VideoInfo:
     title: str
     url: str
     site: str = SITE_OTHER
     is_live: bool = False
+    live_status: str = ""
     is_multi_video: bool = False
     entry_count: int = 1
 
@@ -748,6 +774,39 @@ def _reraise_download(
             raise RuntimeError(
                 "TwitCasting 拒絕存取（401/403）。請確認登入憑證有效且該帳號有觀看權限，或點「管理登入憑證」重新同步。"
             ) from exc
+    if site == SITE_X:
+        if "broadcast is no longer available" in lowered:
+            raise RuntimeError("這場 X 直播已結束，而且沒有開放回放。") from exc
+        if "has not yet started" in lowered or "scheduled to start" in lowered:
+            raise RuntimeError("這場 X 直播還沒開始。請等開播後再貼上同一個網址。") from exc
+        if "not available from your location" in lowered or "geo restricted" in lowered:
+            raise RuntimeError("這場 X 直播在你的地區無法觀看。") from exc
+        if "unsupported url" in lowered:
+            raise RuntimeError(
+                "不支援這個 X 網址。請貼上單場直播或回放（例如 https://x.com/i/broadcasts/編號）。"
+            ) from exc
+        if "guest token" in lowered or "rate limit" in lowered or "http error 429" in lowered:
+            raise RuntimeError(
+                "X 暫時拒絕訪客存取。請稍後再試，或點「管理憑證」同步 X 登入後再下載。"
+            ) from exc
+        if (
+            "sign in" in lowered
+            or "not authorized" in lowered
+            or "login required" in lowered
+            or "http error 401" in lowered
+            or "http error 403" in lowered
+        ):
+            from auth_sync import saved_cookie_path
+
+            has_saved = match_login(login) == "saved" and saved_cookie_path(SITE_X) is not None
+            if has_saved:
+                raise RuntimeError(
+                    "X 拒絕存取這場直播。已存的 X 登入可能已過期，或這個帳號沒有觀看權限。"
+                    "請點「管理憑證」重新同步 X 登入。"
+                ) from exc
+            raise RuntimeError(
+                "X 拒絕存取這場直播。若這是限定觀看，請點「管理憑證」同步 X（Twitter）登入後再試。"
+            ) from exc
     if site == SITE_YOUTUBE:
         if (
             cookie_invalid
@@ -808,7 +867,7 @@ class _YdlLogger:
 
 
 def _apply_js_runtime(opts: dict, site: str) -> None:
-    if site == SITE_TWITCASTING:
+    if site in {SITE_TWITCASTING, SITE_X}:
         return
     runtimes: dict[str, dict[str, str]] = {}
     for name, binary in (("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs")):
@@ -869,6 +928,8 @@ def probe_video(
     site = detect_source_site(url)
     if site == SITE_TWITCASTING:
         _validate_twitcasting_url(url)
+    elif site == SITE_X:
+        _validate_x_url(url)
 
     ydl_logger = _YdlLogger(on_progress, site=site)
     opts = {
@@ -909,7 +970,10 @@ def probe_video(
             if not entries:
                 raise RuntimeError("這個清單裡沒有可下載的影片。")
             info = entries[0]
-        is_live = bool(info.get("is_live"))
+        live_status = str(info.get("live_status") or "")
+        is_live = bool(info.get("is_live")) or live_status == "is_live"
+        if site == SITE_X and live_status == "is_upcoming":
+            raise RuntimeError("這場 X 直播還沒開始。請等開播後再貼上同一個網址。")
         if site == SITE_TWITCASTING and is_live:
             raise RuntimeError(
                 "這場 TwitCasting 目前正在直播中。現階段僅支援下載已結束的直播存檔，請等直播結束並轉為存檔後再試。"
@@ -932,6 +996,7 @@ def probe_video(
             url=webpage,
             site=site,
             is_live=is_live,
+            live_status=live_status,
             is_multi_video=is_multi_video,
             entry_count=entry_count,
         )
@@ -1043,6 +1108,7 @@ def _download_one(
     quality: str = "best",
     login: str = "none",
     cookie_file: str | None = None,
+    is_live: bool = False,
 ) -> Path:
     import yt_dlp
 
@@ -1083,6 +1149,13 @@ def _download_one(
     if site == SITE_TWITCASTING:
         # TwitCasting fMP4 HLS 串流中途常有新的 #EXT-X-MAP，需交給 ffmpeg 處理
         opts["hls_prefer_native"] = False
+    if site == SITE_X:
+        opts["http_headers"] = {"Referer": "https://x.com/", "Origin": "https://x.com"}
+        if is_live:
+            opts["retries"] = 20
+            opts["fragment_retries"] = 20
+        else:
+            opts["concurrent_fragment_downloads"] = 4
     cookie_tmp = _use_login(opts, login, cookie_file, url=url)
     metadata = {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": False}
     if kind == "MP4":
@@ -1105,6 +1178,8 @@ def _download_one(
     else:
         _emit(on_progress, f"開始下載 {kind}...")
     watcher_done = None
+    if site == SITE_X and is_live:
+        _emit(on_progress, "這場 X 直播正在進行，會從現在錄到結束。要提早結束請按停止。")
     if site == SITE_TWITCASTING:
         _emit(on_progress, "TwitCasting 串流使用 ffmpeg 下載，長影片需要幾分鐘，請稍候...")
         watcher_done = _start_ffmpeg_hls_watcher(folder, started, kind, on_progress)
@@ -1456,6 +1531,8 @@ def download_media(
     cookie_file: str | None = None,
     is_multi_video: bool = False,
     entry_count: int = 1,
+    is_live: bool = False,
+    live_status: str = "",
 ) -> DownloadResult:
     if not want_mp4 and not want_mp3:
         raise RuntimeError("請至少勾選 MP4 或 MP3。")
@@ -1487,11 +1564,15 @@ def download_media(
         page_url = probed.url
         is_multi_video = probed.is_multi_video
         entry_count = probed.entry_count
+        is_live = probed.is_live
+        live_status = probed.live_status
     title = safe_title(title, limit=140)
     folder = _output_folder(base_dir, title)
     _emit(on_progress, f"輸出資料夾：{folder}")
     if is_multi_video:
         _emit(on_progress, f"偵測到多段直播存檔（共 {entry_count} 段），將逐段下載並自動合併。")
+    if site == SITE_X and not is_live and live_status == "was_live":
+        _emit(on_progress, "這是 X 直播回放，將下載完整存檔。")
     result = DownloadResult(title=title, folder=folder)
 
     if want_mp4:
@@ -1505,6 +1586,7 @@ def download_media(
             result.mp4 = _download_one(
                 url, folder, title, "MP4", on_progress, stop_event,
                 quality=match_video_quality(video_quality), login=login, cookie_file=cookie_file,
+                is_live=is_live,
             )
 
     if want_mp3:
@@ -1529,6 +1611,7 @@ def download_media(
                 else:
                     result.mp3 = _download_one(
                         url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
+                        is_live=is_live,
                     )
         else:
             if is_multi_video:
@@ -1540,6 +1623,7 @@ def download_media(
             else:
                 result.mp3 = _download_one(
                     url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
+                    is_live=is_live,
                 )
         if result.mp3 and page_url:
             try:
@@ -3071,6 +3155,8 @@ def transcribe_source(
             source_url=probed.url,
             is_multi_video=probed.is_multi_video,
             entry_count=probed.entry_count,
+            is_live=probed.is_live,
+            live_status=probed.live_status,
         )
         if result.mp3 is None:
             raise RuntimeError("沒有取得 MP3，無法辨識。")

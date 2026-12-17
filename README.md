@@ -13,7 +13,7 @@ Windows 桌面工具，整合 **影片與直播存檔下載 → 語音轉字幕 
 程式分為四個分頁，並支援**步驟間自動銜接**：
 
 1. **1. 下載影片**
-   - 支援 **YouTube**（一般影片、會員限定／需登入影片）與 **TwitCasting** 直播存檔（支援單段與多段錄播自動合併）。
+   - 支援 **YouTube**（一般影片、會員限定／需登入影片）、**TwitCasting** 直播存檔（支援單段與多段錄播自動合併），以及 **X（Twitter）直播與回放**（`https://x.com/i/broadcasts/編號`；進行中的直播會從當下錄到結束，已結束且有回放的會下載完整存檔）。
    - 可同時勾選輸出 **MP4** 與 **MP3**；MP4 畫質可選「最高」、「1080p」、「720p」或「480p」（無對應畫質時自動挑選最接近的較低畫質）。
    - 內建 YouTube 強化下載機制：自動偵測本機 JS Runtime（Node.js／Deno／Bun／QuickJS）、遇格式受限時自動切換備用客戶端重試，並於 Cookie 失效或權限不足時提供中文排查指引。
    - 下載完成後會依上傳日期與標題存於 `downloads/` 子資料夾，並自動：
@@ -47,7 +47,7 @@ Windows 桌面工具，整合 **影片與直播存檔下載 → 語音轉字幕 
 
 ## 登入憑證管理（會員限定／需登入影片）
 
-在「1. 下載影片」點擊 **「管理登入憑證」** 即可設定 YouTube 與 TwitCasting 登入狀態。所有憑證僅儲存在本機 `auth_store/` 資料夾，程式不接收帳號密碼，下載時會自動套用已保存的憑證。
+在「1. 下載影片」點擊 **「管理登入憑證」** 即可設定 YouTube、TwitCasting 與 X（Twitter）登入狀態。所有憑證僅儲存在本機 `auth_store/` 資料夾，程式不接收帳號密碼，下載時會自動套用已保存的憑證。公開的 X 直播不需登入；限定觀看的直播才需要同步 X 登入。
 
 提供兩種匯入方式：
 - **方法 A｜瀏覽器擴充功能一鍵同步（推薦）**：於 Chrome／Edge 載入未封裝擴充功能（選擇本程式資料夾內的 `browser_extension`），登入對應網站後點一下擴充圖示即可同步回主程式。
@@ -120,7 +120,7 @@ python yt_downloader.py
 ## 專案結構
 
 - `yt_downloader.py`：Tkinter 桌面主程式與四分頁介面
-- `media_tools.py`：下載（YouTube／TwitCasting）、語音轉字幕、翻譯、多檔 SRT 合併、語言偵測與 FFmpeg 字幕燒錄核心模組
+- `media_tools.py`：下載（YouTube／TwitCasting／X 直播）、語音轉字幕、翻譯、多檔 SRT 合併、語言偵測與 FFmpeg 字幕燒錄核心模組
 - `auth_sync.py`：本機憑證儲存管理、本機同步接收伺服器與 cURL／`cookies.txt` 匯入
 - `updater.py`：GitHub Releases 版本檢查與一鍵更新機制
 - `browser_extension/`：Chrome／Edge 登入憑證一鍵同步擴充功能（Manifest V3）

@@ -19,6 +19,15 @@ const SITE_CONFIG = {
       "https://accounts.google.com/",
     ],
   },
+  x: {
+    label: "X",
+    domains: ["x.com", "twitter.com"],
+    urls: [
+      "https://x.com/",
+      "https://twitter.com/",
+      "https://api.x.com/",
+    ],
+  },
 };
 
 const verEl = document.getElementById("ver");
@@ -27,6 +36,7 @@ const msgEl = document.getElementById("msg");
 const btnCurrent = document.getElementById("btnCurrent");
 const btnTc = document.getElementById("btnTc");
 const btnYt = document.getElementById("btnYt");
+const btnX = document.getElementById("btnX");
 
 if (verEl && EXT_VERSION) {
   verEl.textContent = `v${EXT_VERSION}`;
@@ -46,6 +56,14 @@ function detectSiteFromUrl(url) {
     const host = new URL(url).hostname.toLowerCase();
     if (host === "twitcasting.tv" || host.endsWith(".twitcasting.tv")) {
       return "twitcasting";
+    }
+    if (
+      host === "x.com" ||
+      host.endsWith(".x.com") ||
+      host === "twitter.com" ||
+      host.endsWith(".twitter.com")
+    ) {
+      return "x";
     }
     if (
       host === "youtube.com" ||
@@ -135,6 +153,7 @@ async function collectCookies(site) {
 function setBusy(busy) {
   btnTc.disabled = busy;
   btnYt.disabled = busy;
+  btnX.disabled = busy;
   btnCurrent.disabled = busy || !currentSite;
 }
 
@@ -189,7 +208,7 @@ async function init() {
       btnCurrent.textContent = `同步目前分頁（${SITE_CONFIG[currentSite].label}）`;
       btnCurrent.disabled = false;
     } else {
-      btnCurrent.textContent = "目前分頁不是 TwitCasting / YouTube";
+      btnCurrent.textContent = "目前分頁不是 TwitCasting / YouTube / X";
       btnCurrent.disabled = true;
     }
   } catch (_) {
@@ -204,5 +223,6 @@ btnCurrent.addEventListener("click", () => {
 });
 btnTc.addEventListener("click", () => syncSite("twitcasting"));
 btnYt.addEventListener("click", () => syncSite("youtube"));
+btnX.addEventListener("click", () => syncSite("x"));
 
 init();
