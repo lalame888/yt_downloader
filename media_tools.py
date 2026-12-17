@@ -184,6 +184,32 @@ def available_subtitle_path(path: Path, overwrite: bool) -> Path:
         index += 1
 
 
+def word_subtitle_path(path: Path) -> Path:
+    """Transcribe 逐詞時間軸。【Transcribe 2】標題.srt → 【Transcribe 2-逐詞】標題.srt。"""
+    stem = path.stem
+    if stem.startswith("【") and "】" in stem:
+        tag, rest = stem.split("】", 1)
+        if not tag.endswith("-逐詞"):
+            tag = f"{tag}-逐詞"
+        stem = f"{tag}】{rest}"
+    else:
+        stem = f"【逐詞】{stem}"
+    return path.with_name(f"{stem}{path.suffix}")
+
+
+def available_transcribe_outputs(path: Path, overwrite: bool) -> tuple[Path, Path]:
+    """斷句檔與逐詞檔使用同一組編號，避免只蓋到其中一個。"""
+    if overwrite:
+        return path, word_subtitle_path(path)
+    index = 0
+    while True:
+        candidate = path if index == 0 else path.with_name(f"{path.stem}({index}){path.suffix}")
+        words = word_subtitle_path(candidate)
+        if not candidate.exists() and not words.exists():
+            return candidate, words
+        index += 1
+
+
 def match_model(text: str) -> str | None:
     raw = (text or "").strip()
     if not raw:
@@ -3139,12 +3165,39 @@ def _generate_cohere(model, inputs):
     return outputs, moved
 
 
-def _cues_for_slice(processor, outputs, moved, language: str | None, start: float, end: float) -> list[Cue]:
+def _words_as_cues(words: list[dict], offset: float) -> list[Cue]:
+    """模型給出的每個詞和它自己的時間，不再斷句、也不補前後空白。"""
+    cues: list[Cue] = []
+    for word in words:
+        text = str(word.get("text") or "").strip()
+        if not text:
+            continue
+        stamp = word.get("timestamp")
+        if not stamp or len(stamp) < 2:
+            if cues:
+                cues[-1].text = _append_joined_text(cues[-1].text, text) if not _is_only_punct(text) else cues[-1].text + text
+            continue
+        try:
+            start = float(stamp[0])
+            end = float(stamp[1])
+        except (TypeError, ValueError):
+            continue
+        if end < start:
+            end = start
+        if end <= start:
+            end = start + 0.02
+        cues.append(Cue(offset + start, offset + end, text))
+    return cues
+
+
+def _cues_for_slice(
+    processor, outputs, moved, language: str | None, start: float, end: float,
+) -> tuple[list[Cue], list[Cue]]:
     sequences = outputs.sequences if hasattr(outputs, "sequences") else outputs
     texts = _as_text_list(processor.decode(sequences, skip_special_tokens=True))
     alignment = getattr(outputs, "alignment_logits", None)
     if alignment is None:
-        return _fallback_cue(texts, start, end, language)
+        return _fallback_cue(texts, start, end, language), []
     try:
         timestamps = processor.align_word_timestamps(
             texts,
@@ -3154,16 +3207,17 @@ def _cues_for_slice(processor, outputs, moved, language: str | None, start: floa
             audio_chunk_index=_batch_get(moved, "audio_chunk_index"),
         )
     except Exception:
-        return _fallback_cue(texts, start, end, language)
+        return _fallback_cue(texts, start, end, language), []
     results = _as_dicts(timestamps)
     if len(results) != 1:
-        return _fallback_cue(texts, start, end, language)
+        return _fallback_cue(texts, start, end, language), []
     words = _ordered_words(results[0])
+    raw = _words_as_cues(words, start) if words else []
     cues = _cues_from_words(words, start, language) if words else []
     if cues:
-        return cues
+        return cues, raw
     transcript = str(results[0].get("text") or "").strip()
-    return _fallback_cue([transcript] if transcript else texts, start, end, language)
+    return _fallback_cue([transcript] if transcript else texts, start, end, language), raw
 
 
 def _pad_transcribe_cues(cues: list[Cue], duration: float) -> list[Cue]:
@@ -3338,6 +3392,8 @@ def transcribe_cohere_file(
     transcript_mode: str,
     on_progress,
     stop_event: threading.Event | None = None,
+    *,
+    word_srt_path: Path | None = None,
 ) -> Path:
     import numpy as np
 
@@ -3358,6 +3414,7 @@ def transcribe_cohere_file(
     wav_path = srt_path.with_name(srt_path.stem + ".16k.tmp.wav")
     cues: list[Cue] = []
     hold: list[Cue] = []
+    word_cues: list[Cue] = []
     duration = 0.0
     try:
         _render_transcribe_wav(audio_path, wav_path, on_progress, stop_event)
@@ -3398,7 +3455,7 @@ def transcribe_cohere_file(
                         transcript_mode=mode,
                     )
                     outputs, moved = _generate_cohere(model, inputs)
-                    new_cues = _cues_for_slice(processor, outputs, moved, spoken, pos, end)
+                    new_cues, new_words = _cues_for_slice(processor, outputs, moved, spoken, pos, end)
                     del inputs, outputs, moved
                     break
                 except RuntimeError as exc:
@@ -3414,11 +3471,16 @@ def transcribe_cohere_file(
                     model, processor, device = _load_cohere(repo, on_progress, prefer_cuda=False)
             _absorb_slice(cues, hold, new_cues, pos, end, is_last)
             _separate_cues(cues)
+            if pos > 0.05:
+                word_cues = [word for word in word_cues if word.start < pos - 0.02]
+            word_cues.extend(new_words)
             shown = [*cues, *hold]
             for cue in new_cues:
                 _emit(on_progress, f"{format_ts(cue.end)}  {cue.text}", False)
             if shown and (len(shown) == 1 or len(shown) % 20 == 0):
                 write_srt(srt_path, _prepare_transcribe_cues(cues, hold, duration))
+                if word_srt_path is not None and word_cues:
+                    write_srt(word_srt_path, sorted(word_cues, key=lambda cue: (cue.start, cue.end)))
                 _emit(on_progress, f"已寫入 {len(shown)} 句到 {srt_path.name}")
             if is_last:
                 break
@@ -3436,9 +3498,13 @@ def transcribe_cohere_file(
         wav_path.unlink(missing_ok=True)
         if cues or hold:
             write_srt(srt_path, _prepare_transcribe_cues(cues, hold, duration))
+        if word_srt_path is not None and word_cues:
+            write_srt(word_srt_path, sorted(word_cues, key=lambda cue: (cue.start, cue.end)))
     if not cues:
         raise RuntimeError("沒有辨識到任何文字。")
     _emit(on_progress, f"字幕完成：{srt_path}")
+    if word_srt_path is not None and word_cues:
+        _emit(on_progress, f"逐詞時間軸完成：{word_srt_path}")
     return srt_path
 
 
@@ -3509,14 +3575,23 @@ def transcribe_source(
         srt_path = folder / subtitle_output_name(audio.stem, model_size)
         _emit(on_progress, f"輸出資料夾：{folder}")
 
-    chosen = available_subtitle_path(srt_path, overwrite)
-    if chosen != srt_path:
-        _emit(on_progress, f"同名字幕已存在，改存成 {chosen.name}")
-    srt_path = chosen
+    word_path: Path | None = None
+    if is_cohere_transcribe(model_size):
+        original = srt_path
+        srt_path, word_path = available_transcribe_outputs(srt_path, overwrite)
+        if srt_path != original:
+            _emit(on_progress, f"同名字幕已存在，改存成 {srt_path.name}")
+    else:
+        chosen = available_subtitle_path(srt_path, overwrite)
+        if chosen != srt_path:
+            _emit(on_progress, f"同名字幕已存在，改存成 {chosen.name}")
+        srt_path = chosen
 
     if is_cohere_transcribe(model_size):
         if initial_prompt.strip():
             _emit(on_progress, "Transcribe 2 不使用提示語，已略過。")
+        if word_path is not None:
+            _emit(on_progress, f"另存模型逐詞時間軸：{word_path.name}")
         return transcribe_cohere_file(
             audio,
             srt_path,
@@ -3525,6 +3600,7 @@ def transcribe_source(
             "clean" if transcript_mode == "clean" else "verbatim",
             on_progress,
             stop_event,
+            word_srt_path=word_path,
         )
     if transcript_mode == "clean":
         _emit(on_progress, "去除口語贅詞只適用 Transcribe 2，這次仍用 Whisper。")

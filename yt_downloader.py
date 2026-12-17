@@ -52,6 +52,7 @@ from media_tools import (
     subtitle_prefix_info,
     transcribe_source,
     translate_subtitle,
+    word_subtitle_path,
 )
 from updater import (
     UpdateInfo,
@@ -760,6 +761,7 @@ def _resolve_target_prompt(target_label: str) -> dict[str, str]:
 _PROMPT_LANG_SUFFIX = re.compile(
     r"\.[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?(?:\+[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?)?$"
 )
+_PROMPT_MODEL_PREFIX = re.compile(r"^【[^】]*】")
 
 
 def _prompt_video_name(subtitle_path: str | Path | None) -> str:
@@ -834,6 +836,79 @@ def ai_subtitle_prompt(
         "    - 若字幕行數過多超過單次輸出上限，請自動拆分成 `Part1`、`Part2` 等多個完整檔案，**絕對不可摘要、省略或中途截斷**。\n"
         "2. **結構鎖死**：\n"
         "    - 序號與時間軸必須 100% 原樣保留，不可合併、刪除或拆開段落（僅修正明顯的跨小時時間軸系統筆誤）。\n"
+        "    - 每一段固定為四行結構：\n"
+        "        1. 序號\n"
+        "        2. 時間軸\n"
+        f"        3. 修正後的正確{src_original}\n"
+        f"        4. {tgt_display}譯文\n"
+    )
+
+
+def transcribe_word_prompt(
+    source_label: str,
+    target_label: str,
+    subtitle_path: str | Path | None = None,
+) -> str:
+    """給 Transcribe 逐詞時間軸。背景與用字要求比照通用提示，輸入是尚未分句的詞。"""
+    source_code = match_code(source_label, TRANSLATE_LANGS) or "ja"
+    src = _SOURCE_PROMPT_PROFILES.get(source_code, _SOURCE_PROMPT_PROFILES["auto"])
+    tgt = _resolve_target_prompt(target_label)
+
+    src_name = src["name"]
+    src_original = "原文" if src_name == "原文" else f"{src_name}原文"
+    tgt_display = tgt["display"]
+    honorific_rule = src["honorific_zh"] if tgt["is_zh"] else src["honorific_other"]
+    filler_rule = src["filler"].replace("譯文", "中文") if tgt["is_zh"] else src["filler"]
+    video_name = _PROMPT_MODEL_PREFIX.sub("", _prompt_video_name(subtitle_path)).strip()
+    header = f"這是 [ {video_name} ] 的語音辨識逐詞稿。\n\n" if video_name else ""
+
+    return (
+        f"{header}"
+        f"你是一位{src['expertise']}的專業字幕翻譯與校對師。\n"
+        f"我會提供一份由語音辨識（ASR）產生的逐詞時間軸，而不是已經分好句的字幕。"
+        f"每一段只是模型聽出來的一個詞，以及那個詞被說出來的時間。"
+        f"請你直接透過三階段推理與校對流程，先把這些零碎的詞重組成分句，"
+        f"再將{src_original}除錯潤字並翻譯成自然道地的「{tgt_display}」，最後輸出標準雙語 `.srt` 檔案。\n"
+        "\n"
+        "---\n"
+        "\n"
+        "### 一、 三階段全自動處理邏輯（必須在內部嚴格執行後再輸出）\n"
+        "\n"
+        "1. **第一階段：全篇通讀與背景自動推理（Global Context Inference）**\n"
+        "    - 在動筆翻譯前，請先快速掃描整份逐詞稿的頭尾與高頻詞彙，自行建立這份音檔的「背景知識庫」：\n"
+        "        - 判斷直播／影片類型（如：個人雜談、雙人連動、遊戲實況、歌回、企劃訪談等）。\n"
+        "        - 推斷說話者身分、常見口頭禪、性格與說話節奏（如：自嘲、毒舌、謙虛、嗨咖等）。\n"
+        "        - 盤點全篇反覆出現的**人名、團體名、歌曲名、遊戲名稱、活動名稱與圈內術語**。\n"
+        f"2. **第二階段：ASR 語音辨識除錯與{src_name}潤字**\n"
+        f"    - {src['asr_issue']}\n"
+        f"    - 請依據第一階段推斷出的背景知識與領域常識，{src['asr_fix']}，但**不可擅自增減原意或改寫句型**。\n"
+        f"3. **第三階段：自然口語化翻譯（{tgt_display}）**\n"
+        f"    - 譯文必須像{tgt['audience']}在看直播時聽到的自然口語，貼合第一階段判讀出的說話者語氣與情緒起伏，避免生硬的逐字機翻或書面腔。\n"
+        "\n"
+        "---\n"
+        "\n"
+        "### 二、 專有名詞與用字規範\n"
+        "\n"
+        "1. **歌曲／作品／遊戲名稱處理**：\n"
+        f"    - 遇到歌名、動畫、遊戲或企劃名稱時，{src['work_orig']}。\n"
+        f"    - {tgt['work_rule']}\n"
+        "2. **人名與稱呼**：\n"
+        f"    - {honorific_rule}\n"
+        f"3. **{tgt['script_rule_title']}**：\n"
+        f"    - {tgt['script_rule_body']}\n"
+        "4. **語氣詞處理**：\n"
+        f"    - {filler_rule}\n"
+        "\n"
+        "---\n"
+        "\n"
+        "### 三、 輸出格式\n"
+        "\n"
+        "1. **檔案交付與防截斷**：\n"
+        "    - 直接產出可下載的 `.srt` 檔案（對話回覆中**不要貼出字幕全文**，僅需簡短列出你推斷出的影片背景與修正的重點專有名詞即可；若這個環境不支援提供檔案下載，再把完整 `.srt` 放進程式碼區塊方便一次複製）。\n"
+        "    - 若字幕行數過多超過單次輸出上限，請自動拆分成 `Part1`、`Part2` 等多個完整檔案，**絕對不可摘要、省略或中途截斷**。\n"
+        "2. **把零碎的詞組成字幕**：\n"
+        "    - 輸入還沒有分成句子。請自行重組，讓每一段都是觀眾讀得完、也跟得上說話的一句。\n"
+        "    - 斷在哪裡、一段放進哪些詞、時間從哪裡到哪裡，請依語意、停頓和可讀性自己決定。詞上的時間只是這些字大約在什麼時候被說出來的依據。\n"
         "    - 每一段固定為四行結構：\n"
         "        1. 序號\n"
         "        2. 時間軸\n"
@@ -1803,6 +1878,10 @@ class App:
         Btn(self.tr_ai_extra, "合併多個檔案成 SRT", command=self._merge_ai_subtitles, compact=True).pack(
             anchor="w", pady=(0, 8)
         )
+        self.tr_word_prompt_btn = Btn(
+            self.tr_ai_extra, "複製逐詞版本提示", command=self._copy_word_prompt, compact=True,
+        )
+        self.tr_path.trace_add("write", lambda *_: self._sync_word_prompt_button())
         self.tr_google_extra = tk.Frame(extra, bg=BG)
         self._callout(self.tr_google_extra, self.tr_preview)
 
@@ -1950,6 +2029,7 @@ class App:
             self.tr_start.config(text="複製給 AI 的提示", command=self._copy_translate_prompt, state="normal")
         else:
             self.tr_start.config(text="開始翻譯", command=self.start_translate, state="normal")
+        self._sync_word_prompt_button()
 
     def _sync_translate_preview(self):
         source = match_code(self.tr_lang.get(), TRANSLATE_LANGS) or "ja"
@@ -1958,11 +2038,24 @@ class App:
         target_name = target or "語言代碼"
         self.tr_preview.set(f"譯文 .{target_name}.srt　·　對照 .{source_name}+{target_name}.srt")
 
-    def _copy_translate_prompt(self):
+    def _subtitle_names_transcribe(self) -> bool:
+        raw = self.tr_path.get().strip().strip('"')
+        return "transcribe" in Path(raw).name.lower()
+
+    def _sync_word_prompt_button(self, *_args):
+        button = getattr(self, "tr_word_prompt_btn", None)
+        if button is None:
+            return
+        if self.tr_mode.get() != "google" and self._subtitle_names_transcribe():
+            button.pack(anchor="w", pady=(0, 8))
+        else:
+            button.pack_forget()
+
+    def _copy_prompt(self, builder, kind: str):
         source = self.tr_lang.get()
         target = self.tr_target.get()
         subtitle_raw = self.tr_path.get()
-        text = ai_subtitle_prompt(source, target, subtitle_raw)
+        text = builder(source, target, subtitle_raw)
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update()
@@ -1970,9 +2063,15 @@ class App:
         tgt_name = _resolve_target_prompt(target)["display"]
         video_name = _prompt_video_name(subtitle_raw)
         if video_name:
-            self.tr_status.set(f"已複製（{src_name} → {tgt_name}，{video_name}）")
+            self.tr_status.set(f"已複製{kind}（{src_name} → {tgt_name}，{video_name}）")
         else:
-            self.tr_status.set(f"已複製（{src_name} → {tgt_name}）")
+            self.tr_status.set(f"已複製{kind}（{src_name} → {tgt_name}）")
+
+    def _copy_translate_prompt(self):
+        self._copy_prompt(ai_subtitle_prompt, "提示")
+
+    def _copy_word_prompt(self):
+        self._copy_prompt(transcribe_word_prompt, "逐詞版本提示")
 
     def _merge_ai_subtitles(self):
         ref_raw = self.tr_path.get().strip().strip('"')
@@ -2203,12 +2302,25 @@ class App:
                     force_cpu=force_cpu,
                 )
                 self.whisper_last = srt_path.parent
+                word_path = word_subtitle_path(srt_path)
+                has_words = word_path.exists()
                 try:
                     self.root.after(0, lambda p=srt_path: self._apply_transcribed_srt(p))
                 except tk.TclError:
                     pass
                 report(f"完成：{srt_path.name}")
-                self._finish_ok("完成", "字幕已儲存：\n" + str(srt_path))
+                if has_words:
+                    report(f"逐詞時間軸：{word_path.name}")
+                    self._finish_ok(
+                        "完成",
+                        "程式斷句字幕：\n"
+                        + str(srt_path)
+                        + "\n\n模型逐詞時間軸：\n"
+                        + str(word_path)
+                        + "\n\n翻譯步驟已帶入程式斷句的字幕。",
+                    )
+                else:
+                    self._finish_ok("完成", "字幕已儲存：\n" + str(srt_path))
             except Exception as exc:
                 self._watch_stop(exc, report)
 
