@@ -105,6 +105,10 @@ class JobStopped(Exception):
         self.output = output
 
 
+class LiveEnded(Exception):
+    """直播平台回報已結束，錄製可以收尾。"""
+
+
 def is_stopped(err: BaseException) -> bool:
     seen: set[int] = set()
     current: BaseException | None = err
@@ -313,6 +317,37 @@ def _require(module: str, pip_name: str, feature: str):
         ) from exc
 
 
+_YTDLP_LIVE_TITLE_STAMP = re.compile(r" \d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+
+
+def _strip_ytdlp_live_stamp(title: str) -> str:
+    """讀取直播資訊時，yt-dlp 會在標題後面加上當下時間。檔名不要跟著每次確認而改變。"""
+    return _YTDLP_LIVE_TITLE_STAMP.sub("", title or "").strip()
+
+
+_RECORD_SPAN = re.compile(r"^\d{2}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_")
+
+
+def _clock_span(started: float, ended: float) -> str:
+    start = time.strftime("%H-%M-%S", time.localtime(started))
+    end = time.strftime("%H-%M-%S", time.localtime(ended))
+    return f"{start}_{end}_"
+
+
+def prefix_record_span(path: Path | None, started: float, ended: float) -> Path | None:
+    """不是從頭錄的檔案，檔名前面加上開始時間_結束時間。"""
+    if path is None or not path.is_file() or _RECORD_SPAN.match(path.name):
+        return path
+    dest = path.with_name(_clock_span(started, ended) + path.name)
+    if dest.exists():
+        number = 1
+        while dest.with_name(f"{dest.stem}({number}){dest.suffix}").exists():
+            number += 1
+        dest = dest.with_name(f"{dest.stem}({number}){dest.suffix}")
+    path.replace(dest)
+    return dest
+
+
 def media_basename(title: str, upload_date: str, channel: str) -> str:
     """YYYYMMDD影片名稱-頻道名稱。"""
     video = safe_title(title, limit=80)
@@ -360,7 +395,7 @@ def site_label(site: str) -> str:
     return _SITE_LABELS.get(site, "網站")
 
 
-def _validate_twitcasting_url(url: str) -> None:
+def _validate_twitcasting_url(url: str, *, allow_channel: bool = False) -> None:
     parsed = urlparse((url or "").strip())
     parts = [part for part in parsed.path.split("/") if part]
     if not parts:
@@ -372,6 +407,8 @@ def _validate_twitcasting_url(url: str) -> None:
             "這是 TwitCasting 的直播清單頁。請先點進單場存檔（網址含 /movie/數字）再貼上網址。"
         )
     if len(parts) == 1:
+        if allow_channel:
+            return
         raise RuntimeError(
             "這是 TwitCasting 的直播首頁（對應正在開播中的直播）。"
             "目前僅支援下載已結束的直播存檔，請貼上單場存檔網址（含 /movie/數字）。"
@@ -418,6 +455,7 @@ class VideoInfo:
     live_status: str = ""
     is_multi_video: bool = False
     entry_count: int = 1
+    release_timestamp: float | None = None
 
 
 LOGIN_CHOICES = (
@@ -993,17 +1031,43 @@ def _use_login(opts: dict, login: str, cookie_file: str | None, url: str = "") -
     return None
 
 
+def _is_waiting_live_error(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return (
+        "usernotlive" in name
+        or "has not yet started" in msg
+        or "scheduled to start" in msg
+        or "is not currently live" in msg
+        or "usernotlive" in msg
+    )
+
+
+def live_phase(info: VideoInfo) -> str:
+    """waiting：還沒開播。live：正在播。ended：已結束。vod：一般影片。"""
+    status = (info.live_status or "").lower()
+    if info.is_live or status == "is_live":
+        return "live"
+    if status in {"is_upcoming", "upcoming"}:
+        return "waiting"
+    if status in {"was_live", "post_live"}:
+        return "ended"
+    return "vod"
+
+
 def probe_video(
     url: str,
     login: str = "none",
     cookie_file: str | None = None,
     on_progress=None,
+    *,
+    for_record: bool = False,
 ) -> VideoInfo:
     import yt_dlp
 
     site = detect_source_site(url)
     if site == SITE_TWITCASTING:
-        _validate_twitcasting_url(url)
+        _validate_twitcasting_url(url, allow_channel=for_record)
     elif site == SITE_X:
         _validate_x_url(url)
 
@@ -1027,6 +1091,8 @@ def probe_video(
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:
+            if for_record and _is_waiting_live_error(exc):
+                return VideoInfo(title="", url=url, site=site, is_live=False, live_status="is_upcoming")
             _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
         if not isinstance(info, dict):
             raise RuntimeError("無法取得影片資訊。")
@@ -1048,12 +1114,17 @@ def probe_video(
             info = entries[0]
         live_status = str(info.get("live_status") or "")
         is_live = bool(info.get("is_live")) or live_status == "is_live"
-        if site == SITE_X and live_status == "is_upcoming":
+        if not for_record and site == SITE_X and live_status == "is_upcoming":
             raise RuntimeError("這場 X 直播還沒開始。請等開播後再貼上同一個網址。")
-        if site == SITE_TWITCASTING and is_live:
+        if not for_record and site == SITE_TWITCASTING and is_live:
             raise RuntimeError(
                 "這場 TwitCasting 目前正在直播中。現階段僅支援下載已結束的直播存檔，請等直播結束並轉為存檔後再試。"
             )
+        release_at = info.get("release_timestamp")
+        try:
+            release_timestamp = float(release_at) if release_at else None
+        except (TypeError, ValueError):
+            release_timestamp = None
         upload_date = str(info.get("upload_date") or "")
         if not re.fullmatch(r"\d{8}", upload_date):
             timestamp = info.get("timestamp") or info.get("release_timestamp")
@@ -1065,7 +1136,7 @@ def probe_video(
             or info.get("uploader_id")
             or ""
         )
-        title = media_basename(info.get("title") or "video", upload_date, str(channel))
+        title = media_basename(_strip_ytdlp_live_stamp(str(info.get("title") or "video")), upload_date, str(channel))
         webpage = str(info.get("webpage_url") or url).strip()
         return VideoInfo(
             title=title,
@@ -1075,6 +1146,7 @@ def probe_video(
             live_status=live_status,
             is_multi_video=is_multi_video,
             entry_count=entry_count,
+            release_timestamp=release_timestamp,
         )
     finally:
         if cookie_tmp is not None:
@@ -1174,6 +1246,312 @@ def _start_ffmpeg_hls_watcher(
     return done
 
 
+def _is_ffmpeg_process(name: str) -> bool:
+    """imageio 內附的執行檔叫 ffmpeg-win-x86_64-v9.0.2.exe，不是 ffmpeg.exe。"""
+    stem = Path(name).name.lower()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+    return stem == "ffmpeg" or stem.startswith("ffmpeg-")
+
+
+def _ffmpeg_descendant_pids() -> list[int]:
+    """目前這個程式底下的 ffmpeg。暫停錄製時要把串流程序一起停住。"""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return []
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+    children: dict[int, list[tuple[int, str]]] = {}
+    try:
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            children.setdefault(int(entry.th32ParentProcessID), []).append(
+                (int(entry.th32ProcessID), entry.szExeFile)
+            )
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+    found: list[int] = []
+    pending = [os.getpid()]
+    seen = set(pending)
+    while pending:
+        parent = pending.pop()
+        for pid, name in children.get(parent, []):
+            if pid in seen:
+                continue
+            seen.add(pid)
+            pending.append(pid)
+            if _is_ffmpeg_process(name):
+                found.append(pid)
+    return found
+
+
+def _set_process_suspended(pid: int, suspended: bool) -> bool:
+    if os.name != "nt":
+        return False
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    ntdll = ctypes.windll.ntdll
+    handle = kernel32.OpenProcess(0x0800, False, pid)
+    if not handle:
+        return False
+    try:
+        status = ntdll.NtSuspendProcess(handle) if suspended else ntdll.NtResumeProcess(handle)
+        return int(status) == 0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _resume_pids(pids: set[int]) -> None:
+    for pid in list(pids):
+        _set_process_suspended(pid, False)
+
+
+def _watch_record_stop(stop_event, folder: Path, started: float, on_progress, release_stop: threading.Event, settled: threading.Event) -> None:
+    """停止錄製時結束 yt-dlp 叫起來的 ffmpeg，並持續回報等待進度。"""
+    announced = False
+    noticed = 0.0
+    try:
+        while not release_stop.is_set():
+            if stop_event is not None and stop_event.is_set():
+                if not announced:
+                    announced = True
+                    noticed = time.time()
+                    _emit(on_progress, "正在停止錄製。會先結束下載程式，再把已錄的內容合成可播放的 MP4。")
+                if not release_stop.is_set():
+                    _terminate_ffmpeg_children()
+                    size = _folder_media_size(folder, started)
+                    waited = max(0, int(time.time() - noticed))
+                    _emit(
+                        on_progress,
+                        f"正在結束下載程式…已錄 {size / (1024 * 1024):.1f} MB，已等待 {waited} 秒",
+                        False,
+                    )
+            if release_stop.wait(0.4):
+                break
+    finally:
+        settled.set()
+
+
+def _terminate_ffmpeg_children() -> None:
+    if os.name != "nt":
+        return
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    for pid in _ffmpeg_descendant_pids():
+        _set_process_suspended(pid, False)
+        handle = kernel32.OpenProcess(0x0001, False, pid)
+        if handle:
+            kernel32.TerminateProcess(handle, 1)
+            kernel32.CloseHandle(handle)
+
+
+def _start_pause_watcher(pause_event: threading.Event | None, stop_event) -> threading.Event:
+    done = threading.Event()
+    if pause_event is None:
+        return done
+    suspended: set[int] = set()
+
+    def run() -> None:
+        while not done.wait(0.4):
+            if stop_event is not None and stop_event.is_set():
+                _resume_pids(suspended)
+                suspended.clear()
+                continue
+            if pause_event.is_set():
+                for pid in _ffmpeg_descendant_pids():
+                    if pid not in suspended and _set_process_suspended(pid, True):
+                        suspended.add(pid)
+            elif suspended:
+                _resume_pids(suspended)
+                suspended.clear()
+        _resume_pids(suspended)
+
+    threading.Thread(target=run, daemon=True).start()
+    return done
+
+
+def _stream_kinds(path: Path) -> set[str]:
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            creationflags=_NO_WINDOW,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return set()
+    text = proc.stderr.decode("utf-8", errors="replace")
+    kinds: set[str] = set()
+    if re.search(r"Stream #\d+:\d+.*: Video:", text):
+        kinds.add("video")
+    if re.search(r"Stream #\d+:\d+.*: Audio:", text):
+        kinds.add("audio")
+    return kinds
+
+
+def _recording_parts(folder: Path, title: str) -> list[Path]:
+    found: list[Path] = []
+    try:
+        paths = list(folder.iterdir())
+    except OSError:
+        return found
+    for path in paths:
+        if not path.is_file():
+            continue
+        name = path.name
+        if ".part-Frag" in name or name.endswith(".ytdl"):
+            continue
+        if not name.endswith(".part"):
+            continue
+        try:
+            if path.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        if title and not name.startswith(title):
+            continue
+        found.append(path)
+    return found
+
+
+def _spare_name(path: Path) -> Path:
+    if not path.exists():
+        return path
+    number = 1
+    while True:
+        candidate = path.with_name(f"{path.stem}({number}){path.suffix}")
+        if not candidate.exists():
+            return candidate
+        number += 1
+
+
+def _finalize_recording(folder: Path, title: str, on_progress, started: float | None = None) -> Path | None:
+    """把直播中途停止留下的分段，合成一支可以播放的 MP4。"""
+    dest = folder / f"{title}.mp4"
+    parts = _recording_parts(folder, title)
+    if dest.is_file() and dest.stat().st_size > 0:
+        fresh = started is None or dest.stat().st_mtime >= started - 2
+        if fresh:
+            _remove_recording_leftovers(folder, title, dest)
+            return dest
+        dest = _spare_name(dest)
+    if not parts:
+        return None
+    _emit(on_progress, "正在確認已錄的影像和聲音...")
+    video: Path | None = None
+    audio: Path | None = None
+    both: Path | None = None
+    for path in parts:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        _emit(on_progress, f"正在確認片段（{size / (1024 * 1024):.1f} MB）...", False)
+        kinds = _stream_kinds(path)
+        if "video" in kinds and "audio" in kinds:
+            if both is None or size > both.stat().st_size:
+                both = path
+        elif "video" in kinds:
+            if video is None or size > video.stat().st_size:
+                video = path
+        elif "audio" in kinds:
+            if audio is None or size > audio.stat().st_size:
+                audio = path
+    if video is not None and audio is not None:
+        inputs = [video, audio]
+    elif both is not None:
+        inputs = [both]
+    elif video is not None:
+        inputs = [video]
+    elif audio is not None:
+        inputs = [audio]
+    else:
+        _emit(on_progress, "已錄的片段裡沒有可合成的影像或聲音。")
+        return None
+    total_bytes = 0
+    for item in inputs:
+        try:
+            total_bytes += item.stat().st_size
+        except OSError:
+            pass
+    _emit(on_progress, "正在把已錄的內容合成可播放的 MP4...")
+    cmd = [ffmpeg_exe(), "-y"]
+    for item in inputs:
+        cmd += ["-i", str(item)]
+    cmd += ["-c", "copy", "-movflags", "+faststart", str(dest)]
+    log_path = folder / ".finalize.ffmpeg.log"
+    try:
+        _run_ffmpeg_growing(cmd, dest, total_bytes, on_progress, log_path)
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        _emit(on_progress, f"合成 MP4 失敗：{exc}")
+        return None
+    if not dest.is_file() or dest.stat().st_size <= 0:
+        return None
+    _remove_recording_leftovers(folder, title, dest)
+    _emit(on_progress, f"已合成可播放的 MP4：{dest.name}")
+    return dest
+
+
+def _remove_recording_leftovers(folder: Path, title: str, dest: Path) -> None:
+    try:
+        paths = list(folder.iterdir())
+    except OSError:
+        return
+    for path in paths:
+        if path == dest or not path.is_file():
+            continue
+        name = path.name
+        if title and not name.startswith(title):
+            continue
+        if name.endswith(".ytdl") or name.endswith(".part") or ".part-Frag" in name:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _folder_media_size(folder: Path, started: float) -> int:
+    total = 0
+    try:
+        for path in folder.iterdir():
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in {".mp4", ".mp3", ".part", ".ts", ".mkv", ".m4a"} and not path.name.endswith(".part"):
+                continue
+            stat = path.stat()
+            if stat.st_mtime >= started - 2:
+                total += stat.st_size
+    except OSError:
+        return total
+    return total
+
+
 def _download_one(
     url: str,
     folder: Path,
@@ -1185,6 +1563,14 @@ def _download_one(
     login: str = "none",
     cookie_file: str | None = None,
     is_live: bool = False,
+    *,
+    recording: bool = False,
+    from_start: bool = False,
+    pause_event: threading.Event | None = None,
+    end_event: threading.Event | None = None,
+    assembling: threading.Event | None = None,
+    capture_ended: list[float] | None = None,
+    started_late: list[bool] | None = None,
 ) -> Path:
     import yt_dlp
 
@@ -1194,6 +1580,19 @@ def _download_one(
 
     def hook(data):
         _check_stop(stop_event)
+        if end_event is not None and end_event.is_set():
+            raise LiveEnded("直播已結束")
+        if pause_event is not None and pause_event.is_set():
+            if not last_ui.get("paused"):
+                last_ui["paused"] = True
+                _emit(on_progress, "已暫停。按繼續會接著錄。")
+            while pause_event.is_set():
+                _check_stop(stop_event)
+                if end_event is not None and end_event.is_set():
+                    raise LiveEnded("直播已結束")
+                time.sleep(0.3)
+            last_ui["paused"] = False
+            _emit(on_progress, "繼續錄製。")
         status = data.get("status")
         if status == "downloading":
             now = time.monotonic()
@@ -1202,7 +1601,8 @@ def _download_one(
             last_ui["t"] = now
             percent = (data.get("_percent_str") or "").strip()
             speed = (data.get("_speed_str") or "").strip()
-            _emit(on_progress, f"{kind} 下載中 {percent}  速度 {speed}".strip(), False)
+            verb = "錄製中" if recording else "下載中"
+            _emit(on_progress, f"{kind} {verb} {percent}  速度 {speed}".strip(), False)
         elif status == "finished":
             _emit(on_progress, f"{kind} 串流下載完成，正在處理檔案...")
 
@@ -1221,6 +1621,8 @@ def _download_one(
         "logger": ydl_logger,
         "progress_hooks": [hook],
     }
+    if from_start:
+        opts["live_from_start"] = True
     _apply_js_runtime(opts, site)
     if site == SITE_TWITCASTING:
         # TwitCasting fMP4 HLS 串流中途常有新的 #EXT-X-MAP，需交給 ffmpeg 處理
@@ -1249,24 +1651,109 @@ def _download_one(
         ]
         ext = ".mp3"
 
-    if kind == "MP4":
+    if recording:
+        if kind == "MP4":
+            _emit(on_progress, f"開始錄製 MP4（{label}）。直播結束會自動停止。")
+        else:
+            _emit(on_progress, f"開始錄製 {kind}。直播結束會自動停止。")
+    elif kind == "MP4":
         _emit(on_progress, f"開始下載 MP4（{label}）...")
     else:
         _emit(on_progress, f"開始下載 {kind}...")
     watcher_done = None
-    if site == SITE_X and is_live:
+    if site == SITE_X and is_live and not recording:
         _emit(on_progress, "這場 X 直播正在進行，會從現在錄到結束。要提早結束請按停止。")
-    if site == SITE_TWITCASTING:
+    if site == SITE_TWITCASTING and not recording:
         _emit(on_progress, "TwitCasting 串流使用 ffmpeg 下載，長影片需要幾分鐘，請稍候...")
         watcher_done = _start_ffmpeg_hls_watcher(folder, started, kind, on_progress)
+    elif site == SITE_TWITCASTING and recording:
+        watcher_done = _start_ffmpeg_hls_watcher(folder, started, kind, on_progress)
+    pause_done = _start_pause_watcher(pause_event, stop_event)
+    release_stop = threading.Event()
+    stop_settled = threading.Event()
+    if recording:
+        threading.Thread(
+            target=_watch_record_stop,
+            args=(stop_event, folder, started, on_progress, release_stop, stop_settled),
+            daemon=True,
+        ).start()
+    else:
+        stop_settled.set()
+
+    def locate() -> Path | None:
+        exact = folder / f"{title}{ext}"
+        if exact.is_file() and exact.stat().st_size > 0:
+            return exact
+        fresh = _find_fresh(folder, ext, started)
+        if fresh is not None and fresh.stat().st_size > 0:
+            return fresh
+        candidates: list[Path] = []
+        try:
+            for path in folder.iterdir():
+                if not path.is_file():
+                    continue
+                stat = path.stat()
+                if stat.st_mtime < started - 2 or stat.st_size <= 0:
+                    continue
+                name = path.name.lower()
+                if ext not in name and not name.endswith(".part"):
+                    continue
+                candidates.append(path)
+        except OSError:
+            return None
+        if not candidates:
+            return None
+        return max(candidates, key=lambda path: path.stat().st_size)
+
+    def attempt(options) -> None:
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                ydl.download([url])
+        except LiveEnded:
+            if stop_event is not None and stop_event.is_set():
+                raise JobStopped("已停止")
+            return
+        except Exception as exc:
+            user_stopped = stop_event is not None and stop_event.is_set()
+            if end_event is not None and end_event.is_set() and not user_stopped:
+                return
+            if is_stopped(exc) or (recording and user_stopped):
+                raise JobStopped("已停止") from exc
+            raise
+
+    def finish_recording() -> Path | None:
+        if capture_ended is not None and not capture_ended:
+            capture_ended.append(time.time())
+        release_stop.set()
+        stop_settled.wait(timeout=3)
+        if assembling is not None:
+            assembling.set()
+        try:
+            return _finalize_recording(folder, title, on_progress, started=started)
+        finally:
+            if assembling is not None:
+                assembling.clear()
+
     try:
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+            attempt(opts)
+        except JobStopped:
+            raise
         except Exception as exc:
-            if (
+            if from_start and "live-from-start" in str(exc).lower():
+                if started_late is not None:
+                    started_late.append(True)
+                _emit(on_progress, "無法從開頭補錄，改從現在開始錄。檔名會加上開始時間和結束時間。")
+                retry_opts = dict(opts)
+                retry_opts["live_from_start"] = False
+                try:
+                    attempt(retry_opts)
+                except JobStopped:
+                    raise
+                except Exception as retry_exc:
+                    _reraise_download(retry_exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
+            elif (
                 site == SITE_YOUTUBE
-                and not is_stopped(exc)
                 and "requested format is not available" in str(exc).lower()
             ):
                 _emit(on_progress, "預設來源找不到可用格式，改用備用 YouTube 串流來源重試...")
@@ -1275,25 +1762,288 @@ def _download_one(
                     "youtube": {"player_client": ["web_safari", "tv", "tv_downgraded", "mweb", "web"]},
                 }
                 try:
-                    with yt_dlp.YoutubeDL(retry_opts) as ydl:
-                        ydl.download([url])
+                    attempt(retry_opts)
+                except JobStopped:
+                    raise
                 except Exception as retry_exc:
                     _reraise_download(retry_exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
             else:
                 _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
 
-        found = folder / f"{title}{ext}"
-        if not found.exists():
-            found = _find_fresh(folder, ext, started)
+        if recording and stop_event is not None and stop_event.is_set():
+            raise JobStopped("已停止")
+        found = finish_recording() if recording else locate()
+        if found is None or not found.exists():
+            found = locate()
         if found is None or not found.exists():
             raise RuntimeError(f"下載結束，但找不到 {kind} 檔案。")
-        _emit(on_progress, f"{kind} 完成：{found.name}")
+        if recording and end_event is not None and end_event.is_set():
+            _emit(on_progress, f"直播已結束，{kind} 完成：{found.name}")
+        else:
+            _emit(on_progress, f"{kind} 完成：{found.name}")
         return found
+    except JobStopped as exc:
+        saved = finish_recording() if recording else locate()
+        raise JobStopped("已停止", saved) from exc
     finally:
+        release_stop.set()
+        stop_settled.set()
+        pause_done.set()
         if watcher_done is not None:
             watcher_done.set()
         if cookie_tmp is not None:
             cookie_tmp.unlink(missing_ok=True)
+
+
+def _announce_login(site: str, login: str, on_progress, *, verb: str = "下載") -> None:
+    login = match_login(login)
+    target_site_label = site_label(site)
+    if login == "saved":
+        from auth_sync import get_auth_record
+
+        rec = get_auth_record(site)
+        if rec.exists:
+            suffix = f"（上次更新：{rec.updated_at}）" if rec.updated_at else ""
+            _emit(on_progress, f"使用已存的 {target_site_label} 登入憑證{suffix}。")
+        else:
+            _emit(on_progress, f"尚未儲存 {target_site_label} 登入憑證，將以未登入狀態{verb}。")
+    elif login == "file":
+        _emit(on_progress, f"使用 cookies 檔的 {target_site_label} 登入狀態。")
+    elif login in _LOGIN_BROWSERS:
+        _emit(on_progress, f"讀取目前 {login_label(login)} 的登入狀態。")
+    elif login != "none":
+        _emit(on_progress, f"使用 {login_label(login)} 的 {target_site_label} 登入狀態。")
+
+
+def _wait_record_controls(stop_event, pause_event, on_progress, hold: dict) -> None:
+    _check_stop(stop_event)
+    if pause_event is None or not pause_event.is_set():
+        if hold.get("paused"):
+            hold["paused"] = False
+            _emit(on_progress, "繼續錄製。")
+        return
+    if not hold.get("paused"):
+        hold["paused"] = True
+        _emit(on_progress, "已暫停。按繼續會接著錄。")
+    while pause_event.is_set():
+        _check_stop(stop_event)
+        time.sleep(0.3)
+    hold["paused"] = False
+    _emit(on_progress, "繼續錄製。")
+
+
+def _sleep_record_controls(seconds: float, stop_event, pause_event, on_progress, hold: dict) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        _wait_record_controls(stop_event, pause_event, on_progress, hold)
+        time.sleep(0.25)
+
+
+def _watch_live_end(
+    url: str,
+    login: str,
+    cookie_file: str | None,
+    folder: Path,
+    started: float,
+    end_event: threading.Event,
+    stop_event,
+    pause_event,
+    on_progress,
+    done: threading.Event,
+    assembling: threading.Event | None = None,
+) -> None:
+    last_size = -1
+    stalled = 0
+    announced = False
+    while not done.wait(15):
+        if stop_event is not None and stop_event.is_set():
+            return
+        if pause_event is not None and pause_event.is_set():
+            stalled = 0
+            continue
+        try:
+            info = probe_video(url, login, cookie_file, for_record=True)
+            phase = live_phase(info)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "no longer available" in msg or "has ended" in msg:
+                phase = "ended"
+            else:
+                continue
+        size = _folder_media_size(folder, started)
+        if phase == "live":
+            stalled = 0
+            last_size = size
+            continue
+        if not announced:
+            announced = True
+            _emit(on_progress, "偵測到直播已結束，正在把最後一段寫進檔案。")
+        if size == last_size:
+            stalled += 15
+        else:
+            stalled = 0
+        last_size = size
+        if stalled >= 45:
+            if assembling is not None and assembling.is_set():
+                stalled = 0
+                continue
+            _emit(on_progress, "直播已結束，停止錄製。")
+            end_event.set()
+            _terminate_ffmpeg_children()
+            return
+
+
+def record_livestream(
+    url: str,
+    base_dir: Path,
+    want_mp4: bool,
+    want_mp3: bool,
+    on_progress,
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    video_quality: str = "best",
+    login: str = "none",
+    cookie_file: str | None = None,
+    *,
+    from_now: bool = False,
+) -> DownloadResult:
+    """錄直播。預設從開頭補錄；from_now 為真時只錄按下之後的內容。"""
+    if not want_mp4 and not want_mp3:
+        raise RuntimeError("請至少勾選 MP4 或 MP3。")
+    _check_stop(stop_event)
+    site = detect_source_site((url or "").strip())
+    login = match_login(login)
+    _announce_login(site, login, on_progress, verb="錄製")
+    _emit(on_progress, "正在確認直播狀態。若還沒開播，會等到開播才開始寫檔。")
+
+    hold: dict = {}
+    noted = ""
+    probed: VideoInfo | None = None
+    while True:
+        _wait_record_controls(stop_event, pause_event, on_progress, hold)
+        probed = probe_video(url, login, cookie_file, on_progress=on_progress, for_record=True)
+        phase = live_phase(probed)
+        if phase == "vod":
+            raise RuntimeError("這不是直播網址。一般影片請改用一般下載。")
+        if phase == "ended":
+            _emit(on_progress, "這場直播已經結束，改下載完整回放。")
+            return download_media(
+                url,
+                base_dir,
+                want_mp4,
+                want_mp3,
+                on_progress,
+                stop_event,
+                title=probed.title or None,
+                source_url=probed.url,
+                video_quality=video_quality,
+                login=login,
+                cookie_file=cookie_file,
+                is_multi_video=probed.is_multi_video,
+                entry_count=probed.entry_count,
+                is_live=False,
+                live_status=probed.live_status,
+            )
+        if phase == "live":
+            break
+        when = ""
+        if probed.release_timestamp and probed.release_timestamp > time.time():
+            when = time.strftime("%m/%d %H:%M", time.localtime(probed.release_timestamp))
+        message = f"直播還沒開始{f'（預計 {when}）' if when else ''}。開播後才會寫進檔案。"
+        if message != noted:
+            _emit(on_progress, message)
+            noted = message
+        else:
+            _emit(on_progress, message, False)
+        _sleep_record_controls(8, stop_event, pause_event, on_progress, hold)
+
+    assert probed is not None
+    title = safe_title(probed.title or "直播", limit=140)
+    folder = _output_folder(base_dir, title)
+    page_url = probed.url or url.strip()
+    _emit(on_progress, f"輸出資料夾：{folder}")
+    from_start = site == SITE_YOUTUBE and not from_now
+    if from_now and site == SITE_YOUTUBE:
+        _emit(on_progress, "直播已開始。只錄從這一刻開始的內容，直到直播結束。檔名會加上開始時間和結束時間。")
+    elif from_start:
+        _emit(on_progress, "直播已開始。檔案會從這場直播的開頭錄到結束。")
+    else:
+        _emit(on_progress, "這個網站不能從已經播出的部分補錄。只錄從現在開始的內容，檔名會加上開始時間和結束時間。")
+
+    started = time.time()
+    end_event = threading.Event()
+    watch_done = threading.Event()
+    assembling = threading.Event()
+    threading.Thread(
+        target=_watch_live_end,
+        args=(page_url, login, cookie_file, folder, started, end_event, stop_event, pause_event, on_progress, watch_done, assembling),
+        daemon=True,
+    ).start()
+    result = DownloadResult(title=title, folder=folder)
+    capture_ended: list[float] = []
+    started_late: list[bool] = []
+
+    def stamp_partial(path: Path | None) -> Path | None:
+        if from_start and not started_late:
+            return path
+        ended = capture_ended[-1] if capture_ended else time.time()
+        renamed = prefix_record_span(path, started, ended)
+        if renamed is not None and path is not None and renamed != path:
+            _emit(on_progress, f"檔名已加上錄製時間：{renamed.name}")
+        return renamed
+
+    try:
+        try:
+            if want_mp4 or want_mp3:
+                captured = _download_one(
+                    page_url,
+                    folder,
+                    title,
+                    "MP4" if want_mp4 else "MP3",
+                    on_progress,
+                    stop_event,
+                    quality=match_video_quality(video_quality),
+                    login=login,
+                    cookie_file=cookie_file,
+                    is_live=True,
+                    recording=True,
+                    from_start=from_start,
+                    pause_event=pause_event,
+                    end_event=end_event,
+                    assembling=assembling,
+                    capture_ended=capture_ended,
+                    started_late=started_late,
+                )
+                captured = stamp_partial(captured)
+                if want_mp4:
+                    result.mp4 = captured
+                else:
+                    result.mp3 = captured
+                if stop_event is not None and stop_event.is_set():
+                    raise JobStopped("已停止", result.mp4 or result.mp3)
+            if want_mp3 and result.mp4 and result.mp4.exists():
+                mp3_path = folder / f"{result.mp4.stem}.mp3"
+                try:
+                    extract_mp3(result.mp4, mp3_path, on_progress, stop_event)
+                    result.mp3 = mp3_path
+                except JobStopped as exc:
+                    raise JobStopped("已停止", result.mp4) from exc
+                except Exception as exc:
+                    _emit(on_progress, f"影片已錄好，但轉 MP3 失敗：{exc}")
+        except JobStopped as exc:
+            saved = stamp_partial(exc.output)
+            raise JobStopped("已停止", saved) from exc
+        if result.mp3 and page_url:
+            try:
+                write_mp3_comment(result.mp3, page_url)
+                _emit(on_progress, "已把來源網址寫進 MP3 詳細資料的註解")
+            except Exception as exc:
+                _emit(on_progress, f"MP3 已完成，但註解沒寫成：{exc}")
+        if result.mp4 and page_url:
+            _emit(on_progress, "已把來源網址寫進 MP4 詳細資料的註解")
+    finally:
+        watch_done.set()
+    return result
 
 
 def _concat_media_files(
@@ -1477,6 +2227,63 @@ def _download_multi(
         shutil.rmtree(parts_dir, ignore_errors=True)
 
 
+def _run_ffmpeg_growing(cmd: list[str], dest: Path, total_bytes: int, on_progress, log_path: Path) -> None:
+    """合成時持續回報已寫入的大小。這個步驟不能被停止訊號中斷。"""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    err = log_path.open("w", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, creationflags=_NO_WINDOW)
+    code = 1
+    last_ui = 0.0
+    last_size = -1
+    still_since = time.monotonic()
+    started = time.monotonic()
+    try:
+        while True:
+            try:
+                code = proc.wait(timeout=0.4)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            now = time.monotonic()
+            try:
+                written = dest.stat().st_size if dest.is_file() else 0
+            except OSError:
+                written = 0
+            if written != last_size:
+                last_size = written
+                still_since = now
+            if now - last_ui < 0.8:
+                continue
+            last_ui = now
+            mb = written / (1024 * 1024)
+            waited = max(1, int(now - started))
+            if total_bytes > 0 and 0 < written < total_bytes:
+                pct = max(1, min(99, int(written * 100 / total_bytes)))
+                _emit(
+                    on_progress,
+                    f"正在合成 MP4…{pct}%（{mb:.1f} / {total_bytes / (1024 * 1024):.1f} MB）",
+                    False,
+                )
+            elif written > 0 and now - still_since >= 2:
+                _emit(on_progress, f"正在整理 MP4，讓它可以立刻播放…已寫入 {mb:.1f} MB，已進行 {waited} 秒", False)
+            else:
+                _emit(on_progress, f"正在合成 MP4…已寫入 {mb:.1f} MB，已進行 {waited} 秒", False)
+        if code != 0:
+            err.flush()
+            detail = ""
+            try:
+                detail = log_path.read_text(encoding="utf-8", errors="replace")[-600:].strip()
+            except OSError:
+                detail = ""
+            raise RuntimeError(detail or f"ffmpeg 結束代碼 {code}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        err.close()
+        log_path.unlink(missing_ok=True)
+
+
 def _run_ffmpeg(cmd: list[str], stop_event, log_path: Path) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     err = log_path.open("w", encoding="utf-8", errors="replace")
@@ -1616,23 +2423,8 @@ def download_media(
     _check_stop(stop_event)
     page_url = (source_url or url).strip()
     site = detect_source_site(url)
-    target_site_label = site_label(site)
     login = match_login(login)
-    if login == "saved":
-        from auth_sync import get_auth_record
-
-        rec = get_auth_record(site)
-        if rec.exists:
-            suffix = f"（上次更新：{rec.updated_at}）" if rec.updated_at else ""
-            _emit(on_progress, f"使用已存的 {target_site_label} 登入憑證{suffix}。")
-        else:
-            _emit(on_progress, f"尚未儲存 {target_site_label} 登入憑證，將以未登入狀態下載。")
-    elif login == "file":
-        _emit(on_progress, f"使用 cookies 檔的 {target_site_label} 登入狀態。")
-    elif login in _LOGIN_BROWSERS:
-        _emit(on_progress, f"讀取目前 {login_label(login)} 的登入狀態。")
-    elif login != "none":
-        _emit(on_progress, f"使用 {login_label(login)} 的 {target_site_label} 登入狀態。")
+    _announce_login(site, login, on_progress)
     if not title:
         _emit(on_progress, "正在讀取影片標題...")
         probed = probe_video(url, login, cookie_file, on_progress=on_progress)

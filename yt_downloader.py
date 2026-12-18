@@ -35,7 +35,9 @@ from media_tools import (
     JobStopped,
     check_speech_environment,
     is_cohere_transcribe,
+    detect_source_site,
     download_media,
+    record_livestream,
     install_requirements,
     is_stopped,
     BURN_SIZE_CHOICES,
@@ -117,12 +119,6 @@ def apply_theme(root: tk.Misc) -> None:
     style.configure(".", background=BG, foreground=TEXT, font=(FONT, 10))
     style.configure("TFrame", background=BG)
     style.configure("TLabel", background=BG, foreground=TEXT, font=(FONT, 10))
-    style.configure("TCheckbutton", background=SURFACE, foreground=TEXT, font=(FONT, 10))
-    style.map(
-        "TCheckbutton",
-        background=[("active", "#F3F4F6"), ("disabled", SURFACE)],
-        foreground=[("disabled", "#9CA3AF")],
-    )
     style.configure("TRadiobutton", background=SURFACE, foreground=TEXT, font=(FONT, 10))
     style.configure(
         "TCombobox", padding=(8, 6), relief="flat", borderwidth=0,
@@ -254,6 +250,171 @@ class Btn(tk.Label):
             super().configure(**kw)
         if state is not None:
             self._state = str(state)
+            self._paint()
+        return None
+
+    config = configure
+
+
+def _widget_bg(widget: tk.Misc) -> str:
+    try:
+        return str(widget.cget("bg"))
+    except tk.TclError:
+        return SURFACE
+
+
+def _round_points(x1: float, y1: float, x2: float, y2: float, radius: float) -> list[float]:
+    radius = min(radius, (x2 - x1) / 2, (y2 - y1) / 2)
+    return [
+        x1 + radius, y1, x1 + radius, y1, x2 - radius, y1, x2 - radius, y1,
+        x2, y1, x2, y1 + radius, x2, y1 + radius, x2, y2 - radius, x2, y2 - radius,
+        x2, y2, x2 - radius, y2, x2 - radius, y2, x1 + radius, y2, x1 + radius, y2,
+        x1, y2, x1, y2 - radius, x1, y2 - radius, x1, y1 + radius, x1, y1 + radius, x1, y1,
+    ]
+
+
+class Check(tk.Frame):
+    """自繪勾選框。系統主題的勾選記號是叉叉，所以方塊和勾都自己畫。"""
+
+    def __init__(self, parent, text="", variable=None, command=None, state="normal"):
+        bg = _widget_bg(parent)
+        super().__init__(parent, bg=bg, highlightthickness=0, bd=0)
+        self._bg = bg
+        self._variable = variable if variable is not None else tk.BooleanVar(value=False)
+        self._command = command
+        self._state = "normal"
+        self._hover = False
+        self._pressed = False
+        scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
+        self._box = max(16, round(16 * scale))
+        self.mark = tk.Canvas(
+            self, width=self._box, height=self._box, bg=bg,
+            highlightthickness=0, bd=0,
+        )
+        self.mark.pack(side="left")
+        self.caption = tk.Label(self, text=text, font=(FONT, 10), bg=bg, fg=TEXT, anchor="w")
+        self.caption.pack(side="left", padx=(max(6, round(8 * scale)), 0))
+        for widget in (self, self.mark, self.caption):
+            widget.bind("<Enter>", self._on_enter)
+            widget.bind("<Leave>", self._on_leave)
+            widget.bind("<ButtonPress-1>", self._on_press)
+            widget.bind("<ButtonRelease-1>", self._on_release)
+        self._variable.trace_add("write", self._on_var)
+        if state != "normal":
+            self._state = str(state)
+        self._paint()
+
+    def _on_var(self, *_args):
+        if self.winfo_exists():
+            self._paint()
+
+    def _inside(self) -> bool:
+        px, py = self.winfo_pointerxy()
+        target = self.winfo_containing(px, py)
+        while target is not None:
+            if target is self:
+                return True
+            target = getattr(target, "master", None)
+        return False
+
+    def _on_enter(self, _event=None):
+        if self._state == "disabled":
+            return
+        self._hover = True
+        self._paint()
+
+    def _on_leave(self, _event=None):
+        if self._inside():
+            return
+        self._hover = False
+        self._pressed = False
+        self._paint()
+
+    def _on_press(self, _event=None):
+        if self._state == "disabled":
+            return
+        self._pressed = True
+        self._paint()
+
+    def _on_release(self, event):
+        pressed = self._pressed
+        self._pressed = False
+        if not pressed or self._state == "disabled":
+            self._paint()
+            return
+        if not self._inside():
+            self._paint()
+            return
+        self._variable.set(not bool(self._variable.get()))
+        self._paint()
+        if self._command is not None:
+            self._command()
+
+    def _colors(self) -> tuple[str, str, str]:
+        on = bool(self._variable.get())
+        if self._state == "disabled":
+            if on:
+                return "#93C5FD", "#93C5FD", "#FFFFFF"
+            return "#F3F4F6", "#E5E7EB", ""
+        if on and self._pressed:
+            return "#1E40AF", "#1E40AF", "#FFFFFF"
+        if on and self._hover:
+            return "#1D4ED8", "#1D4ED8", "#FFFFFF"
+        if on:
+            return PRIMARY, PRIMARY, "#FFFFFF"
+        if self._pressed:
+            return "#EFF6FF", PRIMARY, ""
+        if self._hover:
+            return "#F8FAFC", PRIMARY, ""
+        return SURFACE, FIELD_BORDER, ""
+
+    def _paint(self):
+        size = self._box
+        fill, border, tick = self._colors()
+        disabled = self._state == "disabled"
+        cursor = "arrow" if disabled else "hand2"
+        fg = "#9CA3AF" if disabled else TEXT
+        self.configure(bg=self._bg, cursor=cursor)
+        self.mark.configure(bg=self._bg, cursor=cursor)
+        self.caption.configure(bg=self._bg, fg=fg, cursor=cursor)
+        self.mark.delete("all")
+        radius = max(3, round(size * 0.22))
+        inset = 0.5
+        self.mark.create_polygon(
+            _round_points(inset, inset, size - inset, size - inset, radius),
+            smooth=True, splinesteps=24, fill=border, outline=border,
+        )
+        pad = max(1.2, size * 0.08)
+        self.mark.create_polygon(
+            _round_points(inset + pad, inset + pad, size - inset - pad, size - inset - pad, max(2, radius - 1)),
+            smooth=True, splinesteps=24, fill=fill, outline=fill,
+        )
+        if tick:
+            self.mark.create_line(
+                size * 0.26, size * 0.52,
+                size * 0.43, size * 0.70,
+                size * 0.76, size * 0.34,
+                fill=tick, width=max(1.6, size * 0.11),
+                capstyle="round", joinstyle="round",
+            )
+
+    def configure(self, cnf=None, **kw):
+        if cnf is None and not kw:
+            return super().configure()
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        if "command" in kw:
+            self._command = kw.pop("command")
+        if "text" in kw:
+            self.caption.configure(text=kw.pop("text"))
+        state = kw.pop("state", None)
+        if kw:
+            super().configure(**kw)
+        if state is not None:
+            self._state = str(state)
+            if self._state == "disabled":
+                self._hover = False
+                self._pressed = False
             self._paint()
         return None
 
@@ -1456,6 +1617,7 @@ class App:
         self._fit_initial_window()
 
         self.dl_stop = threading.Event()
+        self.dl_pause = threading.Event()
         self.whisper_stop = threading.Event()
         self.translate_stop = threading.Event()
         self.mux_stop = threading.Event()
@@ -1590,16 +1752,20 @@ class App:
         button.pack(side="left", padx=(8, 0))
         return field, button
 
-    def _actions(self, parent, start_text, start_cmd, stop_cmd, open_cmd, status: tk.StringVar):
+    def _actions(self, parent, start_text, start_cmd, stop_cmd, open_cmd, status: tk.StringVar, pause_cmd=None):
         bar = tk.Frame(parent, bg=BG)
         bar.pack(side="bottom", fill="x", padx=20, pady=(8, 10))
         start = Btn(bar, start_text, command=start_cmd, variant="primary")
         start.pack(side="left")
+        pause = None
+        if pause_cmd is not None:
+            pause = Btn(bar, "暫停", command=pause_cmd, state="disabled")
+            pause.pack(side="left", padx=(8, 0))
         stop = Btn(bar, "停止", command=stop_cmd, state="disabled")
         stop.pack(side="left", padx=(8, 0))
         Btn(bar, "開啟資料夾", command=open_cmd).pack(side="left", padx=(8, 0))
         tk.Label(bar, textvariable=status, font=(FONT, 9), bg=BG, fg=MUTED, anchor="e").pack(side="right", padx=(16, 0))
-        return start, stop
+        return start, stop, pause
 
     def _log_box(self, parent):
         status = tk.StringVar(value="準備就緒")
@@ -1736,8 +1902,29 @@ class App:
             "影片網址",
             "支援 YouTube、TwitCasting 直播存檔，以及 X（Twitter）直播與回放。X 請貼 https://x.com/i/broadcasts/編號。",
         )
+        self.dl_mode = tk.StringVar(value="download")
+        mode_row = tk.Frame(source, bg=SURFACE)
+        mode_row.pack(anchor="w", pady=(6, 0))
+        self._segmented(
+            mode_row,
+            self.dl_mode,
+            (("download", "一般下載"), ("record", "錄製直播")),
+            self._sync_download_mode,
+        )
+        self.dl_mode_hint = tk.StringVar()
+        tk.Label(
+            source, textvariable=self.dl_mode_hint, font=(FONT, 9), bg=SURFACE, fg=MUTED,
+            anchor="w", justify="left", wraplength=860,
+        ).pack(anchor="w", pady=(8, 0))
+        self.record_from_now = tk.BooleanVar(value=False)
+        self.record_from_now_btn = Check(source, text="從按下開始錄", variable=self.record_from_now)
         self.dl_url = tk.StringVar()
-        self._entry_row(source, self.dl_url, "貼上網址", self._paste(self.dl_url), font=("Consolas", 11))
+        _url_field, _url_button = self._entry_row(
+            source, self.dl_url, "貼上網址", self._paste(self.dl_url), font=("Consolas", 11),
+        )
+        self._dl_url_row = _url_field.master
+        self.dl_url.trace_add("write", lambda *_: self._sync_download_mode())
+        self._sync_download_mode()
         login_row = tk.Frame(source, bg=SURFACE)
         login_row.pack(fill="x", pady=(8, 0))
         self.auth_summary = tk.StringVar(value=format_auth_summary())
@@ -1767,8 +1954,9 @@ class App:
         self._entry_row(save, self.dl_path, "變更資料夾", lambda: self._choose_dir(self.dl_path), readonly=True)
 
         self.dl_status, self.dl_log = self._log_box(form)
-        self.dl_start, self.dl_stop_btn = self._actions(
+        self.dl_start, self.dl_stop_btn, self.dl_pause_btn = self._actions(
             page, "開始下載", self.start_download, self._stop_download, lambda: self._open(self.dl_last), self.dl_status,
+            pause_cmd=self._toggle_record_pause,
         )
         scroll.pack(fill="both", expand=True)
         scroll.bind_wheel()
@@ -1804,11 +1992,9 @@ class App:
         self.reuse_mp3 = tk.BooleanVar(value=True)
         self.overwrite_srt = tk.BooleanVar(value=False)
         self.transcribe_clean = tk.BooleanVar(value=False)
-        ttk.Checkbutton(flags, text="已有 MP3 就直接用", variable=self.reuse_mp3).pack(side="left", padx=(0, 16))
-        ttk.Checkbutton(flags, text="覆蓋產出字幕", variable=self.overwrite_srt).pack(side="left", padx=(0, 16))
-        self.transcribe_clean_btn = ttk.Checkbutton(
-            flags, text="去除口語贅詞", variable=self.transcribe_clean,
-        )
+        Check(flags, text="已有 MP3 就直接用", variable=self.reuse_mp3).pack(side="left", padx=(0, 16))
+        Check(flags, text="覆蓋產出字幕", variable=self.overwrite_srt).pack(side="left", padx=(0, 16))
+        self.transcribe_clean_btn = Check(flags, text="去除口語贅詞", variable=self.transcribe_clean)
         self.transcribe_clean_btn.pack(side="left")
         self.whisper_model.trace_add("write", self._sync_speech_model)
 
@@ -1825,7 +2011,7 @@ class App:
         self._sync_speech_model()
 
         self.whisper_status, self.whisper_log = self._log_box(form)
-        self.whisper_start, self.whisper_stop_btn = self._actions(
+        self.whisper_start, self.whisper_stop_btn, _pause = self._actions(
             page, "開始轉字幕", self.start_whisper, self._stop_whisper, lambda: self._open(self.whisper_last), self.whisper_status,
         )
         scroll.pack(fill="both", expand=True)
@@ -1886,7 +2072,7 @@ class App:
         self._callout(self.tr_google_extra, self.tr_preview)
 
         self.tr_status, self.tr_log = self._log_box(form)
-        self.tr_start, self.tr_stop_btn = self._actions(
+        self.tr_start, self.tr_stop_btn, _pause = self._actions(
             page, "複製給 AI 的提示", self._copy_translate_prompt, self._stop_translate,
             lambda: self._open(self.translate_last), self.tr_status,
         )
@@ -1923,7 +2109,7 @@ class App:
         tk.Label(name_row, text=".mp4", font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT).pack(side="left")
 
         self.mux_status, self.mux_log = self._log_box(form)
-        self.mux_start, self.mux_stop_btn = self._actions(
+        self.mux_start, self.mux_stop_btn, _pause = self._actions(
             page, "開始封入", self.start_mux, self._stop_mux, lambda: self._open(self.mux_last), self.mux_status,
         )
         scroll.pack(fill="both", expand=True)
@@ -2143,8 +2329,46 @@ class App:
         except Exception as exc:
             messagebox.showerror("錯誤", f"無法開啟資料夾：\n{exc}")
 
+    def _sync_download_mode(self):
+        recording = self.dl_mode.get() == "record"
+        url = self.dl_url.get().strip() if getattr(self, "dl_url", None) is not None else ""
+        youtube = detect_source_site(url) == SITE_YOUTUBE
+        before = getattr(self, "_dl_url_row", None)
+        if recording and youtube:
+            self.dl_mode_hint.set(
+                "YouTube 預設從直播開頭錄。勾選「從按下開始錄」則只錄按下之後的內容，檔名會加上開始和結束時間。"
+            )
+            if not self.record_from_now_btn.winfo_ismapped():
+                self.record_from_now_btn.pack(anchor="w", pady=(6, 0), before=before)
+        elif recording:
+            self.dl_mode_hint.set(
+                "這個網站不能從開頭補錄，只會從現在錄到結束。檔名會寫上開始和結束時間，避免和另一段錄影撞名。"
+            )
+            self.record_from_now_btn.pack_forget()
+        else:
+            self.dl_mode_hint.set("下載已公開的影片、直播回放，或正在進行的 X 直播。")
+            self.record_from_now_btn.pack_forget()
+        if getattr(self, "_busy", {}).get("dl"):
+            return
+        if getattr(self, "dl_start", None) is not None:
+            self.dl_start.config(text="開始錄製" if recording else "開始下載")
+
+    def _toggle_record_pause(self):
+        if not self._busy.get("dl") or self.dl_mode.get() != "record":
+            return
+        if self.dl_pause.is_set():
+            self.dl_pause.clear()
+            self.dl_pause_btn.config(text="暫停")
+            self.dl_status.set("繼續錄製...")
+        else:
+            self.dl_pause.set()
+            self.dl_pause_btn.config(text="繼續")
+            self.dl_status.set("已暫停")
+
     def _stop_download(self):
         self.dl_stop.set()
+        if getattr(self, "dl_pause", None) is not None:
+            self.dl_pause.clear()
         self.dl_status.set("正在停止，請稍候...")
 
     def _stop_whisper(self):
@@ -2171,14 +2395,25 @@ class App:
             messagebox.showwarning("提示", "請至少勾選 MP4 或 MP3。")
             return
         report = self._report(self.dl_status, self.dl_log)
+        recording = self.dl_mode.get() == "record"
+        from_now = bool(self.record_from_now.get())
 
         def worker():
             try:
-                result = download_media(
-                    url, base, want_mp4, want_mp3, report, self.dl_stop,
-                    video_quality=match_video_quality(self.dl_quality.get()),
-                    login="saved",
-                )
+                if recording:
+                    result = record_livestream(
+                        url, base, want_mp4, want_mp3, report, self.dl_stop,
+                        pause_event=self.dl_pause,
+                        video_quality=match_video_quality(self.dl_quality.get()),
+                        login="saved",
+                        from_now=from_now,
+                    )
+                else:
+                    result = download_media(
+                        url, base, want_mp4, want_mp3, report, self.dl_stop,
+                        video_quality=match_video_quality(self.dl_quality.get()),
+                        login="saved",
+                    )
                 self.dl_last = result.folder
                 names = [path.name for path in (result.mp4, result.mp3) if path]
                 whisper_media = result.mp3 or result.mp4
@@ -2196,7 +2431,26 @@ class App:
             except Exception as exc:
                 self._watch_stop(exc, report)
 
-        self._run("dl", worker, self.dl_start, self.dl_stop_btn, self.dl_stop, "下載中...", "開始下載")
+        def restore():
+            self.dl_pause.clear()
+            try:
+                self.dl_pause_btn.config(state="disabled", text="暫停")
+                self.dl_start.config(
+                    state="normal",
+                    text="開始錄製" if self.dl_mode.get() == "record" else "開始下載",
+                )
+            except tk.TclError:
+                pass
+
+        self.dl_pause.clear()
+        self._run(
+            "dl", worker, self.dl_start, self.dl_stop_btn, self.dl_stop,
+            "錄製中..." if recording else "下載中...",
+            "開始錄製" if recording else "開始下載",
+            restore=restore,
+        )
+        if recording and self._busy.get("dl"):
+            self.dl_pause_btn.config(state="normal", text="暫停")
 
     def _ask_yes(self, title: str, message: str) -> bool:
         done = threading.Event()
