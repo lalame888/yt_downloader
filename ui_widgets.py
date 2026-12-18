@@ -1,0 +1,721 @@
+"""視窗元件：按鈕、勾選、輸入框、捲動與配色。"""
+
+from __future__ import annotations
+
+import ctypes
+import tkinter as tk
+from tkinter import ttk
+
+FONT = "Microsoft JhengHei UI"
+PRIMARY = "#2563EB"
+BG = "#F4F6FB"
+SURFACE = "#FFFFFF"
+BORDER = "#E6E8EE"
+LINE = "#E5E7EB"
+TEXT = "#111827"
+MUTED = "#6B7280"
+FIELD_BORDER = "#D0D5DD"
+
+STEPS = (
+    ("download", "1", "下載"),
+    ("whisper", "2", "轉字幕"),
+    ("translate", "3", "翻譯"),
+    ("mux", "4", "封入"),
+)
+
+_BTN_SPEC = {
+    "primary": {
+        "bg": PRIMARY, "fg": "#FFFFFF", "hover": "#1D4ED8", "press": "#1E40AF",
+        "disabled_bg": "#BFDBFE", "disabled_fg": "#F8FAFC", "border": None,
+    },
+    "secondary": {
+        "bg": SURFACE, "fg": "#1F2937", "hover": "#F3F4F6", "press": "#E5E7EB",
+        "disabled_bg": "#F9FAFB", "disabled_fg": "#9CA3AF", "border": FIELD_BORDER,
+    },
+    "danger": {
+        "bg": SURFACE, "fg": "#B91C1C", "hover": "#FEF2F2", "press": "#FEE2E2",
+        "disabled_bg": "#F9FAFB", "disabled_fg": "#FCA5A5", "border": "#FECACA",
+    },
+}
+
+
+def apply_theme(root: tk.Misc) -> None:
+    root.configure(bg=BG)
+    root.option_add("*Font", (FONT, 10))
+    root.option_add("*TCombobox*Listbox.font", (FONT, 10))
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure(".", background=BG, foreground=TEXT, font=(FONT, 10))
+    style.configure("TFrame", background=BG)
+    style.configure("TLabel", background=BG, foreground=TEXT, font=(FONT, 10))
+    style.configure("TRadiobutton", background=SURFACE, foreground=TEXT, font=(FONT, 10))
+    style.configure(
+        "TCombobox", padding=(8, 6), relief="flat", borderwidth=0,
+        arrowsize=24, arrowcolor="#374151",
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", SURFACE), ("!disabled", SURFACE)],
+        foreground=[("readonly", TEXT)],
+        selectbackground=[("readonly", "#DBEAFE")],
+        selectforeground=[("readonly", TEXT)],
+    )
+    style.configure(
+        "Modern.Horizontal.TProgressbar",
+        troughcolor=LINE,
+        background=PRIMARY,
+        bordercolor=LINE,
+        lightcolor=PRIMARY,
+        darkcolor=PRIMARY,
+        thickness=8,
+    )
+    style.configure("Vertical.TScrollbar", background=LINE, troughcolor="#F8FAFC", borderwidth=0, arrowsize=12)
+
+
+def work_area() -> tuple[int, int, int, int]:
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long), ("top", ctypes.c_long),
+            ("right", ctypes.c_long), ("bottom", ctypes.c_long),
+        ]
+
+    rect = RECT()
+    try:
+        ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0)
+    except Exception:
+        rect.right = rect.bottom = 0
+    if rect.right <= rect.left or rect.bottom <= rect.top:
+        return 0, 0, 1280, 800
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def center_window(win: tk.Misc, width: int, height: int) -> None:
+    win.update_idletasks()
+    left, top, right, bottom = work_area()
+    avail_w = right - left
+    avail_h = bottom - top
+    width = min(width, max(720, avail_w - 32))
+    height = min(height, max(640, avail_h - 32))
+    x = left + max(0, (avail_w - width) // 2)
+    y = top + max(0, (avail_h - height) // 2)
+    win.geometry(f"{width}x{height}+{x}+{y}")
+
+
+class Btn(tk.Label):
+    """可上色的按鈕。Windows 主題會忽略 tk.Button 的背景色，所以用 Label 畫。"""
+
+    def __init__(self, parent, text, command=None, variant="secondary", compact=False, state="normal"):
+        self._spec = _BTN_SPEC[variant]
+        self._command = command
+        self._state = "normal"
+        self._hover = False
+        self._pressed = False
+        font = (FONT, 9 if compact else (11 if variant == "primary" else 10))
+        if variant == "primary":
+            font = font + ("bold",)
+        super().__init__(
+            parent,
+            text=text,
+            font=font,
+            padx=10 if compact else 16,
+            pady=5 if compact else 8,
+            highlightthickness=0 if self._spec["border"] is None else 1,
+            cursor="hand2",
+        )
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        if state != "normal":
+            self._state = str(state)
+        self._paint()
+
+    def _on_enter(self, _event=None):
+        self._hover = True
+        self._paint()
+
+    def _on_leave(self, _event=None):
+        self._hover = False
+        self._pressed = False
+        self._paint()
+
+    def _on_press(self, _event=None):
+        if self._state == "disabled":
+            return
+        self._pressed = True
+        self._paint()
+
+    def _on_release(self, event):
+        pressed = self._pressed
+        self._pressed = False
+        self._paint()
+        if not pressed or self._state == "disabled" or self._command is None:
+            return
+        if 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
+            self._command()
+
+    def _paint(self):
+        spec = self._spec
+        if self._state == "disabled":
+            bg, fg, cursor = spec["disabled_bg"], spec["disabled_fg"], "arrow"
+        elif self._pressed:
+            bg, fg, cursor = spec["press"], spec["fg"], "hand2"
+        elif self._hover:
+            bg, fg, cursor = spec["hover"], spec["fg"], "hand2"
+        else:
+            bg, fg, cursor = spec["bg"], spec["fg"], "hand2"
+        border = spec["border"] or bg
+        super().configure(bg=bg, fg=fg, cursor=cursor, highlightbackground=border, highlightcolor=border)
+
+    def configure(self, cnf=None, **kw):
+        if cnf is None and not kw:
+            return super().configure()
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        if "command" in kw:
+            self._command = kw.pop("command")
+        state = kw.pop("state", None)
+        if kw:
+            super().configure(**kw)
+        if state is not None:
+            self._state = str(state)
+            self._paint()
+        return None
+
+    config = configure
+
+
+def _widget_bg(widget: tk.Misc) -> str:
+    try:
+        return str(widget.cget("bg"))
+    except tk.TclError:
+        return SURFACE
+
+
+def _round_points(x1: float, y1: float, x2: float, y2: float, radius: float) -> list[float]:
+    radius = min(radius, (x2 - x1) / 2, (y2 - y1) / 2)
+    return [
+        x1 + radius, y1, x1 + radius, y1, x2 - radius, y1, x2 - radius, y1,
+        x2, y1, x2, y1 + radius, x2, y1 + radius, x2, y2 - radius, x2, y2 - radius,
+        x2, y2, x2 - radius, y2, x2 - radius, y2, x1 + radius, y2, x1 + radius, y2,
+        x1, y2, x1, y2 - radius, x1, y2 - radius, x1, y1 + radius, x1, y1 + radius, x1, y1,
+    ]
+
+
+class Check(tk.Frame):
+    """自繪勾選框。系統主題的勾選記號是叉叉，所以方塊和勾都自己畫。"""
+
+    def __init__(self, parent, text="", variable=None, command=None, state="normal"):
+        bg = _widget_bg(parent)
+        super().__init__(parent, bg=bg, highlightthickness=0, bd=0)
+        self._bg = bg
+        self._variable = variable if variable is not None else tk.BooleanVar(value=False)
+        self._command = command
+        self._state = "normal"
+        self._hover = False
+        self._pressed = False
+        scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
+        self._box = max(16, round(16 * scale))
+        self.mark = tk.Canvas(
+            self, width=self._box, height=self._box, bg=bg,
+            highlightthickness=0, bd=0,
+        )
+        self.mark.pack(side="left")
+        self.caption = tk.Label(self, text=text, font=(FONT, 10), bg=bg, fg=TEXT, anchor="w")
+        self.caption.pack(side="left", padx=(max(6, round(8 * scale)), 0))
+        for widget in (self, self.mark, self.caption):
+            widget.bind("<Enter>", self._on_enter)
+            widget.bind("<Leave>", self._on_leave)
+            widget.bind("<ButtonPress-1>", self._on_press)
+            widget.bind("<ButtonRelease-1>", self._on_release)
+        self._variable.trace_add("write", self._on_var)
+        if state != "normal":
+            self._state = str(state)
+        self._paint()
+
+    def _on_var(self, *_args):
+        if self.winfo_exists():
+            self._paint()
+
+    def _inside(self) -> bool:
+        px, py = self.winfo_pointerxy()
+        target = self.winfo_containing(px, py)
+        while target is not None:
+            if target is self:
+                return True
+            target = getattr(target, "master", None)
+        return False
+
+    def _on_enter(self, _event=None):
+        if self._state == "disabled":
+            return
+        self._hover = True
+        self._paint()
+
+    def _on_leave(self, _event=None):
+        if self._inside():
+            return
+        self._hover = False
+        self._pressed = False
+        self._paint()
+
+    def _on_press(self, _event=None):
+        if self._state == "disabled":
+            return
+        self._pressed = True
+        self._paint()
+
+    def _on_release(self, event):
+        pressed = self._pressed
+        self._pressed = False
+        if not pressed or self._state == "disabled":
+            self._paint()
+            return
+        if not self._inside():
+            self._paint()
+            return
+        self._variable.set(not bool(self._variable.get()))
+        self._paint()
+        if self._command is not None:
+            self._command()
+
+    def _colors(self) -> tuple[str, str, str]:
+        on = bool(self._variable.get())
+        if self._state == "disabled":
+            if on:
+                return "#93C5FD", "#93C5FD", "#FFFFFF"
+            return "#F3F4F6", "#E5E7EB", ""
+        if on and self._pressed:
+            return "#1E40AF", "#1E40AF", "#FFFFFF"
+        if on and self._hover:
+            return "#1D4ED8", "#1D4ED8", "#FFFFFF"
+        if on:
+            return PRIMARY, PRIMARY, "#FFFFFF"
+        if self._pressed:
+            return "#EFF6FF", PRIMARY, ""
+        if self._hover:
+            return "#F8FAFC", PRIMARY, ""
+        return SURFACE, FIELD_BORDER, ""
+
+    def _paint(self):
+        size = self._box
+        fill, border, tick = self._colors()
+        disabled = self._state == "disabled"
+        cursor = "arrow" if disabled else "hand2"
+        fg = "#9CA3AF" if disabled else TEXT
+        self.configure(bg=self._bg, cursor=cursor)
+        self.mark.configure(bg=self._bg, cursor=cursor)
+        self.caption.configure(bg=self._bg, fg=fg, cursor=cursor)
+        self.mark.delete("all")
+        radius = max(3, round(size * 0.22))
+        inset = 0.5
+        self.mark.create_polygon(
+            _round_points(inset, inset, size - inset, size - inset, radius),
+            smooth=True, splinesteps=24, fill=border, outline=border,
+        )
+        pad = max(1.2, size * 0.08)
+        self.mark.create_polygon(
+            _round_points(inset + pad, inset + pad, size - inset - pad, size - inset - pad, max(2, radius - 1)),
+            smooth=True, splinesteps=24, fill=fill, outline=fill,
+        )
+        if tick:
+            self.mark.create_line(
+                size * 0.26, size * 0.52,
+                size * 0.43, size * 0.70,
+                size * 0.76, size * 0.34,
+                fill=tick, width=max(1.6, size * 0.11),
+                capstyle="round", joinstyle="round",
+            )
+
+    def configure(self, cnf=None, **kw):
+        if cnf is None and not kw:
+            return super().configure()
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        if "command" in kw:
+            self._command = kw.pop("command")
+        if "text" in kw:
+            self.caption.configure(text=kw.pop("text"))
+        state = kw.pop("state", None)
+        if kw:
+            super().configure(**kw)
+        if state is not None:
+            self._state = str(state)
+            if self._state == "disabled":
+                self._hover = False
+                self._pressed = False
+            self._paint()
+        return None
+
+    config = configure
+
+
+class Field(tk.Frame):
+    def __init__(self, parent, variable, font=None, readonly=False):
+        super().__init__(parent, bg=SURFACE, highlightbackground=FIELD_BORDER, highlightthickness=1)
+        self.entry = tk.Entry(
+            self,
+            textvariable=variable,
+            font=font or (FONT, 10),
+            relief="flat",
+            bd=0,
+            bg=SURFACE,
+            fg=TEXT,
+            insertbackground=TEXT,
+            readonlybackground="#F8FAFC",
+            disabledbackground="#F3F4F6",
+            disabledforeground="#9CA3AF",
+            highlightthickness=0,
+        )
+        if readonly:
+            self.entry.configure(state="readonly")
+        self.entry.pack(fill="both", expand=True, padx=10, pady=6)
+        self.entry.bind("<FocusIn>", self._focus_in, add="+")
+        self.entry.bind("<FocusOut>", self._focus_out, add="+")
+
+    def _focus_in(self, _event=None):
+        if str(self.entry.cget("state")) != "disabled":
+            self.configure(highlightbackground=PRIMARY)
+
+    def _focus_out(self, _event=None):
+        self.configure(highlightbackground=FIELD_BORDER)
+
+
+class ScrollArea(tk.Frame):
+    def __init__(self, parent):
+        super().__init__(parent, bg=BG)
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0, height=1)
+        self.vsb = ttk.Scrollbar(self, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.body = tk.Frame(self.canvas, bg=BG)
+        self._win = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self.body.bind("<Configure>", self._sync_region)
+        self.canvas.bind("<Configure>", self._sync_region)
+        self._wheel_bound = False
+        self._bar_shown = False
+        self._syncing = False
+
+    def _content_height(self) -> int:
+        return max(self.body.winfo_reqheight(), 1)
+
+    def _fits(self) -> bool:
+        return self._content_height() <= self.canvas.winfo_height() + 1
+
+    def _sync_region(self, _event=None, _follow: bool = True):
+        if self._syncing or not self.canvas.winfo_exists():
+            return
+        self._syncing = True
+        try:
+            width = max(self.canvas.winfo_width(), 1)
+            height = self._content_height()
+            # 視窗變高時，內框只維持內容高度，並釘在左上角。
+            # 不用 bbox("all")，避免捲動範圍被拉高後在上方多出空白。
+            self.canvas.coords(self._win, 0, 0)
+            self.canvas.itemconfigure(self._win, width=width, height=height)
+            self.canvas.configure(scrollregion=(0, 0, width, height))
+            if self._fits():
+                self.canvas.yview_moveto(0)
+            bar_changed = self._update_scrollbar()
+        finally:
+            self._syncing = False
+        if bar_changed and _follow:
+            self._sync_region(_follow=False)
+
+    def _update_scrollbar(self) -> bool:
+        needed = not self._fits()
+        if needed and not self._bar_shown:
+            self._bar_shown = True
+            self.vsb.pack(side="right", fill="y")
+            return True
+        if not needed and self._bar_shown:
+            self._bar_shown = False
+            self.vsb.pack_forget()
+            return True
+        return False
+
+    def bind_wheel(self):
+        if self._wheel_bound:
+            return
+        self._wheel_bound = True
+
+        def on_wheel(event):
+            if self._fits():
+                return "break"
+            self.canvas.yview_scroll(int(-event.delta / 120), "units")
+            return "break"
+
+        def walk(widget):
+            if not isinstance(widget, (tk.Text, ttk.Scrollbar)):
+                widget.bind("<MouseWheel>", on_wheel)
+            for child in widget.winfo_children():
+                walk(child)
+
+        walk(self.body)
+        self.canvas.bind("<MouseWheel>", on_wheel)
+
+
+class StepBar(tk.Frame):
+    def __init__(self, parent, on_change):
+        super().__init__(parent, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
+        self._on_change = on_change
+        self._current = None
+        self._cells = {}
+        self._labels = {}
+        self._bars = {}
+        for key, num, title in STEPS:
+            cell = tk.Frame(self, bg=SURFACE, cursor="hand2")
+            cell.pack(side="left", fill="both", expand=True)
+            bar = tk.Frame(cell, bg=LINE, height=3)
+            bar.pack(side="bottom", fill="x")
+            bar.pack_propagate(False)
+            label = tk.Label(
+                cell, text=f"{num}    {title}", bg=SURFACE, fg=MUTED, font=(FONT, 11), cursor="hand2"
+            )
+            label.pack(pady=(12, 9))
+            self._cells[key] = cell
+            self._labels[key] = label
+            self._bars[key] = bar
+            def on_leave(_event, cell=cell, key=key):
+                px, py = cell.winfo_pointerxy()
+                target = cell.winfo_containing(px, py)
+                while target is not None:
+                    if target is cell:
+                        return
+                    target = getattr(target, "master", None)
+                self._hover(key, False)
+
+            for widget in (cell, label):
+                widget.bind("<Button-1>", lambda _e, k=key: self.select(k))
+                widget.bind("<Enter>", lambda _e, k=key: self._hover(k, True))
+                widget.bind("<Leave>", on_leave)
+
+    def select(self, key: str) -> None:
+        if key == self._current:
+            self._on_change(key)
+            return
+        self._current = key
+        self._paint()
+        self._on_change(key)
+
+    def _hover(self, key: str, on: bool) -> None:
+        if key == self._current:
+            return
+        self._paint(key if on else None)
+
+    def _paint(self, hover_key: str | None = None) -> None:
+        for key, cell in self._cells.items():
+            active = key == self._current
+            hover = key == hover_key and not active
+            bg = "#EFF6FF" if active else ("#F8FAFC" if hover else SURFACE)
+            fg = PRIMARY if active else (TEXT if hover else MUTED)
+            font = (FONT, 11, "bold") if active else (FONT, 11)
+            cell.configure(bg=bg)
+            self._labels[key].configure(bg=bg, fg=fg, font=font)
+            self._bars[key].configure(bg=PRIMARY if active else LINE)
+
+
+def section(parent, title: str, hint: str = "") -> tk.Frame:
+    wrap = tk.Frame(parent, bg=BG)
+    wrap.pack(fill="x", pady=(0, 8))
+    box = tk.Frame(wrap, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
+    box.pack(fill="x")
+    inner = tk.Frame(box, bg=SURFACE)
+    inner.pack(fill="x", padx=14, pady=(8, 10))
+    tk.Label(inner, text=title, font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT, anchor="w").pack(anchor="w")
+    if hint:
+        tk.Label(
+            inner, text=hint, font=(FONT, 9), bg=SURFACE, fg=MUTED,
+            anchor="w", justify="left", wraplength=820,
+        ).pack(anchor="w", pady=(3, 0))
+    return inner
+
+
+def caption(parent, text: str) -> None:
+    tk.Label(
+        parent, text=text, font=(FONT, 9), bg=SURFACE, fg=MUTED,
+        anchor="w", justify="left", wraplength=820,
+    ).pack(anchor="w", pady=(6, 0))
+
+
+def dropdown_matches(query: str, labels: list[str], extras: dict[str, str], *, exact_shows_all: bool) -> list[str]:
+    """依輸入文字找出下拉選項。空白或剛好等於某個選項時回傳全部，方便改選。"""
+    text = query.strip().lower()
+    if not text:
+        return list(labels)
+    exact = [label for label in labels if text == label.lower() or text == extras.get(label, "").lower()]
+    if exact and exact_shows_all:
+        return list(labels)
+    return [label for label in labels if text in label.lower() or text in extras.get(label, "").lower()]
+
+
+def enable_keyword_dropdown(combo: ttk.Combobox, choices: list[tuple[str, str]]) -> None:
+    """可輸入的下拉：點進欄位或打字時，列出對到關鍵字的選項。"""
+    labels = [label for _code, label in choices]
+    extras = {label: code for code, label in choices}
+    combo.configure(values=labels)
+
+    def show(matches: list[str]) -> None:
+        if not matches:
+            combo.configure(values=labels)
+            try:
+                combo.tk.call("ttk::combobox::Unpost", combo._w)
+            except tk.TclError:
+                pass
+            return
+        combo.configure(values=matches)
+        def post() -> None:
+            try:
+                if combo.winfo_exists():
+                    combo.tk.call("ttk::combobox::Post", combo._w)
+            except tk.TclError:
+                pass
+        combo.after(1, post)
+
+    def on_press(event: tk.Event) -> None:
+        try:
+            element = combo.identify(event.x, event.y)
+        except tk.TclError:
+            return
+        if "textarea" not in element:
+            combo.configure(values=labels)
+
+    def on_release(event: tk.Event) -> None:
+        try:
+            element = combo.identify(event.x, event.y)
+        except tk.TclError:
+            return
+        if "textarea" not in element:
+            return
+        show(dropdown_matches(combo.get(), labels, extras, exact_shows_all=True))
+
+    def on_key(event: tk.Event) -> None:
+        if event.keysym in {"Up", "Down", "Return", "Escape", "Tab", "Shift_L", "Shift_R", "Control_L", "Control_R"}:
+            return
+        show(dropdown_matches(combo.get(), labels, extras, exact_shows_all=False))
+
+    combo.bind("<ButtonPress-1>", on_press, add="+")
+    combo.bind("<ButtonRelease-1>", on_release, add="+")
+    combo.bind("<KeyRelease>", on_key, add="+")
+    combo.bind("<<ComboboxSelected>>", lambda _event: combo.configure(values=labels), add="+")
+
+
+def method_choice(parent, variable: tk.StringVar, options: list[tuple[str, str, str, str]]) -> tk.Frame:
+    """並排的做法卡片。options 為 (值, 標題, 角標, 說明)，角標可留空。"""
+    row = tk.Frame(parent, bg=BG)
+    row.pack(fill="x", pady=(0, 8))
+    cards: list[tuple[str, str, tk.Frame, tk.Frame, tk.Label, tk.Label, tk.Label | None]] = []
+
+    def paint(*_args):
+        current = variable.get()
+        for value, title, card, head, title_lbl, desc_lbl, badge_lbl in cards:
+            on = value == current
+            bg = "#EFF6FF" if on else SURFACE
+            card.configure(bg=bg, highlightbackground=PRIMARY if on else BORDER, highlightthickness=2 if on else 1)
+            head.configure(bg=bg)
+            title_lbl.configure(bg=bg, fg="#1E3A8A" if on else TEXT, text=(f"✓  {title}" if on else title))
+            desc_lbl.configure(bg=bg)
+            if badge_lbl is not None:
+                badge_lbl.configure(bg="#FEF3C7")
+
+    def select(value: str):
+        variable.set(value)
+
+    for index, (value, title, badge, desc) in enumerate(options):
+        row.columnconfigure(index, weight=1, uniform="method")
+        card = tk.Frame(row, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, cursor="hand2")
+        card.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else 8, 0))
+        head = tk.Frame(card, bg=SURFACE, cursor="hand2")
+        head.pack(fill="x", padx=12, pady=(10, 0))
+        title_lbl = tk.Label(head, text=title, font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT, cursor="hand2", anchor="w")
+        title_lbl.pack(side="left")
+        badge_lbl = None
+        if badge:
+            badge_lbl = tk.Label(
+                head, text=badge, font=(FONT, 8, "bold"), bg="#FEF3C7", fg="#92400E", padx=6, pady=1, cursor="hand2",
+            )
+            badge_lbl.pack(side="left", padx=(8, 0))
+        desc_lbl = tk.Label(
+            card, text=desc, font=(FONT, 9), bg=SURFACE, fg=MUTED,
+            justify="left", anchor="nw", wraplength=420, cursor="hand2",
+        )
+        desc_lbl.pack(fill="x", anchor="nw", padx=12, pady=(4, 12))
+
+        def fit(event, label=desc_lbl):
+            label.configure(wraplength=max(event.width - 24, 160))
+
+        card.bind("<Configure>", fit)
+        targets = [card, head, title_lbl, desc_lbl]
+        if badge_lbl is not None:
+            targets.append(badge_lbl)
+        for widget in targets:
+            widget.bind("<Button-1>", lambda _event, picked=value: select(picked))
+        cards.append((value, title, card, head, title_lbl, desc_lbl, badge_lbl))
+
+    variable.trace_add("write", paint)
+    paint()
+    return row
+
+
+def choice_chips(parent, variable: tk.StringVar, labels: list[str]) -> tk.Frame:
+    row = tk.Frame(parent, bg=SURFACE)
+    buttons: list[tuple[str, tk.Label]] = []
+
+    def paint(*_args):
+        current = variable.get()
+        for text, btn in buttons:
+            on = text == current
+            btn.configure(bg=PRIMARY if on else "#F3F4F6", fg="#FFFFFF" if on else TEXT)
+
+    def pick(text: str):
+        variable.set(text)
+
+    for text in labels:
+        btn = tk.Label(row, text=text, font=(FONT, 10), padx=12, pady=6, cursor="hand2")
+        btn.bind("<Button-1>", lambda _e, value=text: pick(value))
+        btn.pack(side="left", padx=(0, 6), pady=(6, 0))
+        buttons.append((text, btn))
+    variable.trace_add("write", paint)
+    paint()
+    return row
+
+
+def toggle_card(parent, variable: tk.BooleanVar, title: str, desc: str = "") -> tk.Frame:
+    card = tk.Frame(parent, bg=SURFACE, highlightthickness=1, cursor="hand2", padx=12, pady=8)
+    title_lbl = tk.Label(card, text=title, font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT, cursor="hand2")
+    title_lbl.pack(anchor="w")
+    desc_lbl = None
+    if desc:
+        desc_lbl = tk.Label(card, text=desc, font=(FONT, 9), bg=SURFACE, fg=MUTED, cursor="hand2")
+        desc_lbl.pack(anchor="w", pady=(2, 0))
+
+    def paint(*_args):
+        on = bool(variable.get())
+        bg = "#EFF6FF" if on else SURFACE
+        card.configure(bg=bg, highlightbackground=PRIMARY if on else BORDER)
+        title_lbl.configure(bg=bg, fg="#1E3A8A" if on else TEXT, text=("✓   " if on else "○   ") + title)
+        if desc_lbl is not None:
+            desc_lbl.configure(bg=bg)
+
+    def toggle(_event=None):
+        variable.set(not bool(variable.get()))
+
+    for widget in (card, title_lbl, desc_lbl):
+        if widget is not None:
+            widget.bind("<Button-1>", toggle)
+    variable.trace_add("write", paint)
+    paint()
+    return card
+
+
+def enable_dpi() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass

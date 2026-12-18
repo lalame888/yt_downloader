@@ -111,6 +111,8 @@ def main() -> None:
             "onnxruntime",
             "--collect-submodules",
             "yt_dlp",
+            "--collect-submodules",
+            "workbench",
             "--add-data",
             f"{(ROOT / 'requirements.txt').resolve()};.",
             "--add-data",

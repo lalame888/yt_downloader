@@ -1,6 +1,6 @@
 # yt_downloader
 
-版本：`v1.0.3`
+版本：`v1.0.4`
 
 Windows 桌面工具，整合 **影片與直播存檔下載 → 語音轉字幕 → 字幕翻譯／AI 協作 → 字幕燒錄封入** 四步驟完整工作流，並內建登入憑證同步與應用程式自動更新。
 
@@ -120,7 +120,10 @@ python yt_downloader.py
 ## 專案結構
 
 - `yt_downloader.py`：Tkinter 桌面主程式與四分頁介面
-- `media_tools.py`：下載（YouTube／TwitCasting／X 直播）、語音轉字幕、翻譯、多檔 SRT 合併、語言偵測與 FFmpeg 字幕燒錄核心模組
+- `ui_widgets.py`：按鈕、勾選、輸入框、步驟列與配色
+- `ai_prompts.py`：交給其他 AI 的字幕翻譯提示
+- `media_tools.py`：對外入口。實際下載、轉字幕、翻譯與封入在 `workbench/`
+- `workbench/`：依工作拆開的核心模組。接手時先看 `AGENTS.md`
 - `auth_sync.py`：本機憑證儲存管理、本機同步接收伺服器與 cURL／`cookies.txt` 匯入
 - `updater.py`：GitHub Releases 版本檢查與一鍵更新機制
 - `browser_extension/`：Chrome／Edge 登入憑證一鍵同步擴充功能（Manifest V3）
