@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import os
 import re
 import subprocess
 import tempfile
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
@@ -154,6 +156,124 @@ def _browser_exe(kind: str) -> str | None:
     return None
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_KEYEVENTF_KEYUP = 0x0002
+_VK_CONTROL = 0x11
+_VK_L = 0x4C
+_VK_V = 0x56
+_VK_RETURN = 0x0D
+
+
+def _process_exe(pid: int) -> str:
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _browser_windows(exe_name: str) -> list[tuple[int, str]]:
+    user32 = ctypes.windll.user32
+    found: list[tuple[int, str]] = []
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        title = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, title, length + 1)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if _process_exe(pid.value).lower().endswith(exe_name) and title.value:
+            found.append((int(hwnd), title.value))
+        return True
+
+    user32.EnumWindows(callback_type(callback), 0)
+    return found
+
+
+def _focus_window(hwnd: int) -> bool:
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    foreground = user32.GetForegroundWindow()
+    foreground_tid = user32.GetWindowThreadProcessId(foreground, None)
+    target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    current_tid = kernel32.GetCurrentThreadId()
+    user32.AttachThreadInput(current_tid, foreground_tid, True)
+    user32.AttachThreadInput(current_tid, target_tid, True)
+    user32.ShowWindow(hwnd, 9)
+    user32.BringWindowToTop(hwnd)
+    focused = bool(user32.SetForegroundWindow(hwnd))
+    user32.AttachThreadInput(current_tid, target_tid, False)
+    user32.AttachThreadInput(current_tid, foreground_tid, False)
+    return focused and int(user32.GetForegroundWindow()) == int(hwnd)
+
+
+def _foreground_exe() -> str:
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _process_exe(pid.value).lower()
+
+
+def _tap_key(vk: int, ctrl: bool = False) -> None:
+    user32 = ctypes.windll.user32
+    if ctrl:
+        user32.keybd_event(_VK_CONTROL, 0, 0, 0)
+    user32.keybd_event(vk, 0, 0, 0)
+    user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
+    if ctrl:
+        user32.keybd_event(_VK_CONTROL, 0, _KEYEVENTF_KEYUP, 0)
+
+
+def _paste_extensions_url(exe_name: str) -> bool:
+    windows = _browser_windows(exe_name)
+    if not windows:
+        return False
+    target = None
+    for hwnd, title in windows:
+        if title.lower().startswith("about:blank"):
+            target = hwnd
+            break
+    if target is None:
+        foreground = int(ctypes.windll.user32.GetForegroundWindow())
+        for hwnd, _title in windows:
+            if hwnd == foreground:
+                target = hwnd
+                break
+    if target is None:
+        target = windows[0][0]
+    if not _focus_window(target):
+        return False
+    if not _foreground_exe().endswith(exe_name):
+        return False
+    _tap_key(_VK_L, ctrl=True)
+    time.sleep(0.2)
+    _tap_key(_VK_V, ctrl=True)
+    time.sleep(0.2)
+    _tap_key(_VK_RETURN)
+    return True
+
+
+def _extensions_page_visible(exe_name: str) -> bool:
+    for _hwnd, title in _browser_windows(exe_name):
+        lowered = title.lower()
+        if "擴充功能" in title or "extensions" in lowered:
+            return True
+    return False
+
+
 def _is_auth_problem(text: str) -> bool:
     lowered = text or ""
     keys = (
@@ -253,8 +373,8 @@ class AuthDialog:
                 "1. 讓這個「管理登入憑證」視窗保持開著，先不要關。",
                 "2. 按上面的「開啟擴充資料夾」。畫面會跳出一個資料夾，裡面看得到 popup.html 這類檔案。這個資料夾先不要關。",
                 "3. 打開你平常登入 YouTube、TwitCasting 或 X 的那個瀏覽器。Chrome 和 Edge 都可以，但後面同步時要用同一個。",
-                "4. 如果用 Chrome：按「開啟 Chrome 擴充功能頁」。如果沒打開，請在 Chrome 最上面的網址列輸入 chrome://extensions ，再按 Enter。",
-                "5. 如果用 Edge：按「開啟 Edge 擴充功能頁」。如果沒打開，請在 Edge 最上面的網址列輸入 edge://extensions ，再按 Enter。",
+                "4. 如果用 Chrome：按「開啟 Chrome 擴充功能頁」。程式會複製 chrome://extensions 並打開擴充功能頁。如果沒打開，請在網址列貼上後按 Enter。",
+                "5. 如果用 Edge：按「開啟 Edge 擴充功能頁」。程式會複製 edge://extensions 並打開擴充功能頁。如果沒打開，請在網址列貼上後按 Enter。",
                 "6. Chrome 請看畫面右上角，把「開發人員模式」打開。Edge 請看畫面左邊，把「開發人員模式」打開。",
                 "7. 打開後會多出「載入未封裝項目」（Edge 寫「載入解壓縮的擴充功能」），按它。",
                 "8. 選第 2 步打開的那個資料夾。資料夾名稱是 browser_extension。選好後按「選取資料夾」。",
@@ -382,14 +502,40 @@ class AuthDialog:
         url = "chrome://extensions" if kind == "chrome" else "edge://extensions"
         label = "Chrome" if kind == "chrome" else "Edge"
         exe = _browser_exe(kind)
+        self.win.clipboard_clear()
+        self.win.clipboard_append(url)
+        self.win.update()
+        if not exe:
+            self._set_feedback(f"已複製 {url}。找不到 {label}，請自行打開後在網址列貼上並按 Enter。", ok=False)
+            return
         try:
-            if exe:
-                subprocess.Popen([exe, url], close_fds=True)
-            else:
-                webbrowser.open(url)
-            self._set_feedback(f"已嘗試開啟 {label} 擴充功能頁。如果沒看到，請把 {url} 貼到 {label} 網址列後按 Enter。", ok=True)
+            subprocess.Popen([exe, "--new-window", "about:blank"], close_fds=True)
         except Exception:
-            self._copy_text(url, f"無法直接開啟。已複製 {url}，請貼到 {label} 網址列後按 Enter。")
+            self._set_feedback(f"已複製 {url}。無法打開 {label}，請自行打開後在網址列貼上並按 Enter。", ok=False)
+            return
+        self._set_feedback(f"已複製 {url}，正在打開 {label} 擴充功能頁…", ok=True)
+        self.win.after(700, lambda: self._finish_open_extensions(kind, url, label, 0))
+
+    def _finish_open_extensions(self, kind: str, url: str, label: str, attempt: int) -> None:
+        if not self.win.winfo_exists():
+            return
+        exe_name = "chrome.exe" if kind == "chrome" else "msedge.exe"
+        if not _browser_windows(exe_name):
+            if attempt < 10:
+                self.win.after(400, lambda: self._finish_open_extensions(kind, url, label, attempt + 1))
+                return
+            self._set_feedback(f"已複製 {url}。請切到 {label}，在網址列貼上後按 Enter。", ok=True)
+            return
+        pasted = _paste_extensions_url(exe_name)
+        self.win.after(800, lambda: self._confirm_extensions_page(exe_name, url, label, pasted))
+
+    def _confirm_extensions_page(self, exe_name: str, url: str, label: str, pasted: bool) -> None:
+        if not self.win.winfo_exists():
+            return
+        if pasted and _extensions_page_visible(exe_name):
+            self._set_feedback(f"已開啟 {label} 擴充功能頁。{url} 也已複製。", ok=True)
+            return
+        self._set_feedback(f"已複製 {url}。如果沒看到擴充功能頁，請在 {label} 網址列貼上後按 Enter。", ok=True)
 
     def focus(self) -> None:
         try:
