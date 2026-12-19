@@ -58,9 +58,41 @@ def extract_changelog_section(version: str, changelog_path: Path = CHANGELOG) ->
     return heading, body
 
 
+def usage_guide(version: str) -> str:
+    return (
+        "## 下載與使用方式\n"
+        "\n"
+        f"1. 在這個 Release 頁面下載 `yt_downloader-v{version}.zip`。\n"
+        "2. 把 zip 解壓縮，得到一個完整資料夾。\n"
+        "3. 打開這個資料夾，連點開啟裡面的 `影片工作台.exe`。\n"
+        "\n"
+        "第一次用語音轉字幕時，如果出現安裝顯示卡程式庫的提示，同意後會安裝到同資料夾的 `py_packages`。\n"
+        "\n"
+        "請下載與處理你有權使用的內容。\n"
+        "\n"
+        "## 使用步驟\n"
+        "\n"
+        "程式分成四個步驟，做完一步會把檔案帶到下一步。\n"
+        "\n"
+        "1. **下載**  \n"
+        "   貼上 YouTube、TwitCasting 或 X 直播網址，選擇要下載的內容後按開始。"
+        "會員限定或需要登入的影片，先按「管理登入憑證」，並讓那個視窗保持開著；"
+        "再依視窗裡的說明，用 Chrome 或 Edge 擴充功能同步登入。\n"
+        "2. **轉字幕**  \n"
+        "   確認已帶入聲音或影片，選好語言和模型後按「開始轉字幕」。"
+        "也可以改貼網址，由程式先取得聲音再辨識。\n"
+        "3. **翻譯**  \n"
+        "   預設是「交給其他 AI」。先選好原文字幕和語言，按「複製提示給其他 AI」，"
+        "再到 Gemini、ChatGPT 或 Claude 貼上提示，並附上這份字幕。"
+        "AI 若拆成多個檔，回到這裡合併成一份 SRT。也可以改用 Google 翻譯。\n"
+        "4. **封入**  \n"
+        "   確認影片和字幕後，可先按「預覽與設定字幕」調整樣式，再按「開始封入」。\n"
+    )
+
+
 def build_release_notes(version: str) -> str:
     heading, body = extract_changelog_section(version)
-    return f"{heading}\n\n{body}\n"
+    return f"{usage_guide(version)}\n---\n\n{heading}\n\n{body}\n"
 
 
 def check_consistency(expected_version: str | None = None) -> str:
@@ -78,7 +110,7 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(description="驗證版本號並從 CHANGELOG.md 產生 Release 說明文。")
+    parser = argparse.ArgumentParser(description="驗證版本號，並產生含使用說明與 CHANGELOG 的 Release 說明文。")
     parser.add_argument("--version", help="目標版本號（可帶 v 或 release/v 前綴，預設使用 APP_VERSION）。")
     parser.add_argument("--check", action="store_true", help="驗證 APP_VERSION 與 CHANGELOG.md 是否一致。")
     parser.add_argument("--output", type=Path, help="將產生的 Release 說明文寫入指定檔案。")
