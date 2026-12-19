@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import re
+import subprocess
+import tempfile
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from auth_sync import (
-    SITE_TWITCASTING,
-    SITE_X,
     SITE_YOUTUBE,
     SYNC_PORT,
     AuthRecord,
@@ -20,9 +22,6 @@ from auth_sync import (
     browser_extension_dir,
     clear_site_cookies,
     format_auth_summary,
-    import_from_cookie_file,
-    import_from_curl_text,
-    import_latest_from_downloads,
     list_auth_records,
 )
 from media_tools import (
@@ -41,7 +40,16 @@ from media_tools import (
     install_requirements,
     is_stopped,
     BURN_SIZE_CHOICES,
+    SUBTITLE_ALIGNMENTS,
+    SUBTITLE_FONTS,
     VIDEO_QUALITY_CHOICES,
+    SubtitleStyle,
+    cue_char_count,
+    default_preview_cue_index,
+    delete_subtitle_preset,
+    list_subtitle_presets,
+    load_preview_cues,
+    load_subtitle_style,
     match_burn_size,
     match_code,
     match_model,
@@ -51,9 +59,15 @@ from media_tools import (
     safe_output_stem,
     mux_subtitle,
     open_folder,
+    render_subtitle_preview,
+    save_subtitle_preset,
+    save_subtitle_style,
     subtitle_prefix_info,
+    subtitle_safe_box_pixels,
     transcribe_source,
     translate_subtitle,
+    wrap_capacity_for_style,
+    wrap_width_for_style,
     word_subtitle_path,
 )
 from updater import (
@@ -118,37 +132,65 @@ def code_of(label: str, pairs: list[tuple[str, str]]) -> str:
     return pairs[0][0]
 
 
-AUTH_SITE_CHOICES = [
-    ("auto", "自動判斷"),
-    (SITE_TWITCASTING, "TwitCasting"),
-    (SITE_YOUTUBE, "YouTube"),
-    (SITE_X, "X"),
-]
+def _browser_exe(kind: str) -> str | None:
+    local = os.environ.get("LOCALAPPDATA", "")
+    program_files = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+    program_files_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+    if kind == "chrome":
+        candidates = [
+            Path(program_files) / "Google/Chrome/Application/chrome.exe",
+            Path(program_files_x86) / "Google/Chrome/Application/chrome.exe",
+            Path(local) / "Google/Chrome/Application/chrome.exe",
+        ]
+    else:
+        candidates = [
+            Path(program_files_x86) / "Microsoft/Edge/Application/msedge.exe",
+            Path(program_files) / "Microsoft/Edge/Application/msedge.exe",
+            Path(local) / "Microsoft/Edge/Application/msedge.exe",
+        ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _is_auth_problem(text: str) -> bool:
+    lowered = text or ""
+    keys = (
+        "管理登入憑證",
+        "登入憑證",
+        "需要登入",
+        "會員限定",
+        "同步 YouTube",
+        "同步 X",
+        "同步 TwitCasting",
+        "重新同步",
+    )
+    return any(key in lowered for key in keys)
 
 
 class AuthDialog:
-    """下載分頁附屬的登入憑證管理視窗（瀏覽器擴充一鍵同步 + cURL / cookies.txt 匯入）。"""
+    """下載分頁附屬的登入憑證管理視窗。只提供瀏覽器擴充同步。"""
 
     def __init__(self, parent: tk.Tk, on_changed):
         self.parent = parent
         self.on_changed = on_changed
         self.win = tk.Toplevel(parent)
         self.win.title("管理登入憑證")
-        self.win.minsize(680, 640)
+        self.win.minsize(720, 680)
         self.win.configure(bg=BG)
         self.win.transient(parent)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
 
         self.server = CookieSyncServer(on_synced=self._handle_synced_from_thread)
         self._row_widgets: dict[str, dict[str, object]] = {}
-        self.sync_status = tk.StringVar(value="正在啟動本機同步接收器…")
+        self.sync_status = tk.StringVar(value="正在準備接收瀏覽器同步…")
         self.feedback = tk.StringVar(value="")
-        self.site_choice = tk.StringVar(value=AUTH_SITE_CHOICES[0][1])
 
         self._build_ui()
         self.refresh_records()
         self._start_sync_server()
-        center_window(self.win, 820, 860)
+        center_window(self.win, 880, 920)
 
     def _build_ui(self) -> None:
         bottom = tk.Frame(self.win, bg="#F8FAFC", highlightbackground=BORDER, highlightthickness=1)
@@ -158,7 +200,7 @@ class AuthDialog:
         inner.pack(fill="x", padx=18, pady=10)
         self.feedback_lbl = tk.Label(
             inner, textvariable=self.feedback, font=(FONT, 9), fg=TEXT, bg="#F8FAFC",
-            anchor="w", justify="left", wraplength=620,
+            anchor="w", justify="left", wraplength=680,
         )
         self.feedback_lbl.pack(side="left", fill="x", expand=True)
         Btn(inner, "關閉", command=self.close, compact=True).pack(side="right", padx=(12, 0))
@@ -169,11 +211,16 @@ class AuthDialog:
         shell.pack(fill="x", padx=18, pady=(16, 12))
         self._auth_scroll = scroll
 
-        tk.Label(shell, text="登入憑證", font=(FONT, 16, "bold"), bg=BG, fg=TEXT, anchor="w").pack(
-            anchor="w", pady=(0, 12)
+        tk.Label(shell, text="管理登入憑證", font=(FONT, 16, "bold"), bg=BG, fg=TEXT, anchor="w").pack(
+            anchor="w", pady=(0, 6)
         )
+        tk.Label(
+            shell,
+            text="請讓這個視窗保持開著。同步時不要關，關掉後瀏覽器就傳不進來。",
+            font=(FONT, 10), bg=BG, fg=TEXT, anchor="w", justify="left", wraplength=820,
+        ).pack(anchor="w", pady=(0, 12))
 
-        saved = section(shell, "已儲存")
+        saved = section(shell, "已儲存的資料", "同步成功後，這裡會顯示每個網站目前有沒有存到登入。")
         header = tk.Frame(saved, bg=SURFACE)
         header.pack(fill="x", pady=(10, 2))
         for text, width in (("網站", 14), ("狀態", 16), ("上次更新", 20)):
@@ -182,41 +229,63 @@ class AuthDialog:
         self.rows_frame = tk.Frame(saved, bg=SURFACE)
         self.rows_frame.pack(fill="x")
 
-        ext = section(shell, "瀏覽器同步", "登入網站後，按擴充圖示同步。")
+        ext = section(shell, "用瀏覽器同步", "只要照下面步驟做。第一次要先安裝擴充功能，之後每次只要登入網站再按同步。")
         self.sync_status_lbl = tk.Label(
-            ext, textvariable=self.sync_status, font=(FONT, 9, "bold"), fg="#166534", bg=SURFACE,
-            anchor="w", justify="left",
+            ext, textvariable=self.sync_status, font=(FONT, 10, "bold"), fg="#166534", bg=SURFACE,
+            anchor="w", justify="left", wraplength=800,
         )
         self.sync_status_lbl.pack(fill="x", pady=(10, 4))
         ext_btns = tk.Frame(ext, bg=SURFACE)
         ext_btns.pack(fill="x", pady=(10, 0))
-        Btn(ext_btns, "開啟擴充資料夾", command=self._open_extension_folder, variant="secondary", compact=True).pack(side="left")
-        Btn(
-            ext_btns, "複製 Chrome 擴充頁", compact=True,
-            command=lambda: self._copy_text("chrome://extensions", "已複製 chrome://extensions，請貼到 Chrome 網址列。"),
-        ).pack(side="left", padx=(8, 0))
-        Btn(
-            ext_btns, "複製 Edge 擴充頁", compact=True,
-            command=lambda: self._copy_text("edge://extensions", "已複製 edge://extensions，請貼到 Edge 網址列。"),
-        ).pack(side="left", padx=(8, 0))
-        self.retry_sync_btn = Btn(ext_btns, "重試啟動接收", command=self._start_sync_server, compact=True)
-
-        manual = section(shell, "cURL 或 cookies.txt")
-        tk.Label(manual, text="網站", font=(FONT, 9), bg=SURFACE, fg=MUTED, anchor="w").pack(
-            anchor="w", pady=(10, 0)
-        )
-        choice_chips(manual, self.site_choice, [label for _, label in AUTH_SITE_CHOICES]).pack(anchor="w")
-        imp_btns = tk.Frame(manual, bg=SURFACE)
-        imp_btns.pack(fill="x", pady=(12, 0))
-        Btn(imp_btns, "從剪貼簿匯入 cURL", command=self._import_curl_clipboard, variant="primary", compact=True).pack(side="left")
-        Btn(imp_btns, "讀取下載資料夾的 cookies.txt", command=self._import_latest_downloads, compact=True).pack(
+        Btn(ext_btns, "開啟擴充資料夾", command=self._open_extension_folder, variant="primary").pack(side="left")
+        Btn(ext_btns, "開啟 Chrome 擴充功能頁", command=lambda: self._open_extensions_page("chrome")).pack(
             side="left", padx=(8, 0)
         )
-        Btn(imp_btns, "選擇檔案", command=self._import_pick_file, compact=True).pack(side="left", padx=(8, 0))
+        Btn(ext_btns, "開啟 Edge 擴充功能頁", command=lambda: self._open_extensions_page("edge")).pack(
+            side="left", padx=(8, 0)
+        )
+        self.retry_sync_btn = Btn(ext_btns, "重試啟動接收", command=self._start_sync_server)
+
+        self._add_steps(
+            ext,
+            "第一次安裝擴充功能（只做一次）",
+            (
+                "1. 讓這個「管理登入憑證」視窗保持開著，先不要關。",
+                "2. 按上面的「開啟擴充資料夾」。畫面會跳出一個資料夾，裡面看得到 popup.html 這類檔案。這個資料夾先不要關。",
+                "3. 打開你平常登入 YouTube、TwitCasting 或 X 的那個瀏覽器。Chrome 和 Edge 都可以，但後面同步時要用同一個。",
+                "4. 如果用 Chrome：按「開啟 Chrome 擴充功能頁」。如果沒打開，請在 Chrome 最上面的網址列輸入 chrome://extensions ，再按 Enter。",
+                "5. 如果用 Edge：按「開啟 Edge 擴充功能頁」。如果沒打開，請在 Edge 最上面的網址列輸入 edge://extensions ，再按 Enter。",
+                "6. Chrome 請看畫面右上角，把「開發人員模式」打開。Edge 請看畫面左邊，把「開發人員模式」打開。",
+                "7. 打開後會多出「載入未封裝項目」（Edge 寫「載入解壓縮的擴充功能」），按它。",
+                "8. 選第 2 步打開的那個資料夾。資料夾名稱是 browser_extension。選好後按「選取資料夾」。",
+                "9. 清單裡會出現「影片下載工具 — 登入同步」。如果瀏覽器右上角沒看到它的圖示，按拼圖形狀的擴充功能按鈕，再按這個工具旁邊的圖釘，把它釘選出來。",
+            ),
+        )
+        self._add_steps(
+            ext,
+            "之後每次要同步時",
+            (
+                "1. 先打開這個「管理登入憑證」視窗，並讓它保持開著。上面如果寫「可以同步」，就可以繼續。",
+                "2. 用剛剛安裝擴充功能的那個瀏覽器，打開並登入要下載的網站。YouTube 會員影片請用有加入該頻道會員的帳號。",
+                "3. 按瀏覽器右上角的「影片下載工具 — 登入同步」圖示。",
+                "4. 確認小視窗上寫「已連線到本機下載工具」。如果寫尚未連線，請回到這個視窗，確認它還開著，再按一次擴充圖示。",
+                "5. 依網站按下「同步 YouTube」、「同步 TwitCasting」或「同步 X」。如果目前打開的分頁就是那個網站，也可以按「同步目前分頁」。",
+                "6. 等到小視窗寫同步成功。再看上面「已儲存的資料」，該網站要變成「已儲存」，並出現剛剛的時間。",
+                "7. YouTube 同步完成後，請立刻回到下載畫面按「開始下載」。不要隔太久，瀏覽器可能會自動更換登入資料。",
+            ),
+        )
+
         scroll.bind_wheel()
 
-    def _selected_site_hint(self) -> str:
-        return code_of(self.site_choice.get(), AUTH_SITE_CHOICES)
+    def _add_steps(self, parent, title: str, lines: tuple[str, ...]) -> None:
+        tk.Label(parent, text=title, font=(FONT, 10, "bold"), bg=SURFACE, fg=TEXT, anchor="w").pack(
+            anchor="w", pady=(14, 4)
+        )
+        for line in lines:
+            tk.Label(
+                parent, text=line, font=(FONT, 9), bg=SURFACE, fg=TEXT,
+                anchor="w", justify="left", wraplength=800,
+            ).pack(anchor="w", pady=(0, 4))
 
     def _set_feedback(self, text: str, ok: bool = True) -> None:
         self.feedback.set(text)
@@ -232,11 +301,11 @@ class AuthDialog:
     def _start_sync_server(self) -> None:
         try:
             self.server.start()
-            self.sync_status.set("可以同步。到瀏覽器按擴充圖示。")
+            self.sync_status.set("可以同步。請讓這個視窗保持開著，再到瀏覽器按擴充圖示。")
             self.sync_status_lbl.config(fg="#166534")
             self.retry_sync_btn.pack_forget()
         except OSError as exc:
-            self.sync_status.set(f"● 無法啟動本機接收（埠口 {SYNC_PORT} 可能被佔用）：{exc}")
+            self.sync_status.set(f"目前無法接收同步（埠口 {SYNC_PORT} 可能被佔用）：{exc}。請按「重試啟動接收」。")
             self.sync_status_lbl.config(fg="#B91C1C")
             self.retry_sync_btn.pack(side="left", padx=(8, 0))
 
@@ -309,54 +378,18 @@ class AuthDialog:
         self.win.update()
         self._set_feedback(note, ok=True)
 
-    def _import_curl_clipboard(self) -> None:
+    def _open_extensions_page(self, kind: str) -> None:
+        url = "chrome://extensions" if kind == "chrome" else "edge://extensions"
+        label = "Chrome" if kind == "chrome" else "Edge"
+        exe = _browser_exe(kind)
         try:
-            raw = self.win.clipboard_get()
-        except tk.TclError:
-            self._set_feedback("剪貼簿裡沒有文字。請先在瀏覽器複製 cURL。", ok=False)
-            return
-        try:
-            rec = import_from_curl_text(raw, site_hint=self._selected_site_hint())
-        except Exception as exc:
-            self._set_feedback(str(exc), ok=False)
-            messagebox.showerror("匯入失敗", str(exc), parent=self.win)
-            return
-        self.refresh_records()
-        self._set_feedback(
-            f"已從 cURL 更新 {rec.label} 登入憑證（{rec.updated_at}，共 {rec.cookie_count} 筆 Cookie）。",
-            ok=True,
-        )
-        self.on_changed(rec)
-
-    def _import_latest_downloads(self) -> None:
-        try:
-            found, records = import_latest_from_downloads(site_hint=self._selected_site_hint())
-        except Exception as exc:
-            self._set_feedback(str(exc), ok=False)
-            messagebox.showerror("找不到檔案", str(exc), parent=self.win)
-            return
-        self.refresh_records()
-        summary = "、".join(f"{r.label}（{r.updated_at}）" for r in records)
-        self._set_feedback(f"已從 {found.name} 匯入：{summary}", ok=True)
-        self.on_changed(records[0] if records else None)
-
-    def _import_pick_file(self) -> None:
-        selected = filedialog.askopenfilename(
-            parent=self.win,
-            filetypes=[("cookies", "*.txt"), ("所有檔案", "*.*")],
-        )
-        if not selected:
-            return
-        try:
-            records = import_from_cookie_file(Path(selected), site_hint=self._selected_site_hint())
-        except Exception as exc:
-            self._set_feedback(str(exc), ok=False)
-            messagebox.showerror("匯入失敗", str(exc), parent=self.win)
-            return
-        self.refresh_records()
-        summary = "、".join(f"{r.label}（{r.updated_at}）" for r in records)
-        self._set_feedback(f"已匯入 {Path(selected).name}：{summary}", ok=True)
-        self.on_changed(records[0] if records else None)
+            if exe:
+                subprocess.Popen([exe, url], close_fds=True)
+            else:
+                webbrowser.open(url)
+            self._set_feedback(f"已嘗試開啟 {label} 擴充功能頁。如果沒看到，請把 {url} 貼到 {label} 網址列後按 Enter。", ok=True)
+        except Exception:
+            self._copy_text(url, f"無法直接開啟。已複製 {url}，請貼到 {label} 網址列後按 Enter。")
 
     def focus(self) -> None:
         try:
@@ -589,6 +622,893 @@ class UpdateDialog:
             pass
 
 
+_ALIGN_GRID = (
+    (7, 8, 9),
+    (4, 5, 6),
+    (1, 2, 3),
+)
+_ALIGN_LABELS = {code: label for code, label in SUBTITLE_ALIGNMENTS}
+_FONT_LABELS = {name: label for name, label in SUBTITLE_FONTS}
+_FONT_NAMES = {label: name for name, label in SUBTITLE_FONTS}
+_COLOR_CHIPS = (
+    ("#FFFFFF", "白"),
+    ("#FFE566", "黃"),
+    ("#7DD3FC", "藍"),
+    ("#000000", "黑"),
+)
+
+
+class SubtitlePreviewDialog:
+    """封入步驟的字幕樣式預覽與設定視窗。"""
+
+    def __init__(self, parent: tk.Tk, media: Path, subtitle: Path, style: SubtitleStyle, on_saved):
+        self.parent = parent
+        self.media = Path(media)
+        self.subtitle = Path(subtitle)
+        self.on_saved = on_saved
+        self.style = style.clamp()
+        self.cues = load_preview_cues(self.subtitle, self.style)
+        self.cue_index = default_preview_cue_index(self.cues)
+        self._photo = None
+        self._src_photo = None
+        self._job = 0
+        self._after_id = None
+        self._closed = False
+        self._syncing = False
+        self._frame_key = None
+        self._render_lock = threading.Lock()
+        self._work = Path(tempfile.mkdtemp(prefix="yt_sub_preview_"))
+        self._preview_path = self._work / "preview.png"
+        self._zoom = 1.0
+        self._pan_x = 0
+        self._pan_y = 0
+        self._pan_drag = None
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("字幕樣式預覽")
+        self.win.minsize(980, 680)
+        self.win.configure(bg=BG)
+        self.win.resizable(True, True)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.status = tk.StringVar(value="正在準備預覽…")
+        self.preset_name = tk.StringVar(value="")
+        self.font_label = tk.StringVar(value=_FONT_LABELS.get(self.style.font_name, self.style.font_name))
+        self.font_size = tk.IntVar(value=self.style.font_size)
+        self.bold = tk.BooleanVar(value=self.style.bold)
+        self.italic = tk.BooleanVar(value=self.style.italic)
+        self.primary_color = tk.StringVar(value=self.style.primary_color)
+        self.outline_color = tk.StringVar(value=self.style.outline_color)
+        self.outline = tk.DoubleVar(value=self.style.outline)
+        self.shadow = tk.DoubleVar(value=self.style.shadow)
+        self.alignment = tk.IntVar(value=self.style.alignment)
+        self.offset_x = tk.IntVar(value=self.style.offset_x)
+        self.offset_y = tk.IntVar(value=self.style.offset_y)
+        self.pad_left = tk.IntVar(value=self.style.pad_left)
+        self.pad_right = tk.IntVar(value=self.style.pad_right)
+        self.pad_v = tk.IntVar(value=self.style.pad_v)
+        self.wrap_width = tk.IntVar(value=self.style.wrap_width)
+        self.show_safe_mask = tk.BooleanVar(value=False)
+        self.wrap_hint = tk.StringVar(value="")
+        self.cue_label = tk.StringVar(value="")
+        self.zoom_label = tk.StringVar(value="100%")
+        self._editing_entry = None
+        self._entry_commits: dict[tk.Entry, object] = {}
+        self._tip_index = None
+        self._timeline_dragging = False
+
+        self._build_ui()
+        self.win.bind("<Button-1>", self._commit_entry_if_click_outside, add="+")
+        self._refresh_presets()
+        self._sync_wrap_hint()
+        self._update_cue_label()
+        self._paint_timeline()
+        center_window(self.win, 1180, 780)
+        self._enable_window_maximize()
+        self._schedule_preview(immediate=True)
+
+    def _build_ui(self) -> None:
+        bottom = tk.Frame(self.win, bg="#F8FAFC", highlightbackground=BORDER, highlightthickness=1)
+        bottom.pack(fill="x", side="bottom")
+        inner = tk.Frame(bottom, bg="#F8FAFC")
+        inner.pack(fill="x", padx=18, pady=10)
+        tk.Label(
+            inner, textvariable=self.status, font=(FONT, 9), fg=TEXT, bg="#F8FAFC",
+            anchor="w", justify="left", wraplength=620,
+        ).pack(side="left", fill="x", expand=True)
+        Btn(inner, "關閉", command=self.close, compact=True).pack(side="right", padx=(8, 0))
+        Btn(inner, "儲存並套用", command=self._save_default, variant="primary", compact=True).pack(side="right")
+
+        body = tk.Frame(self.win, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=(14, 8))
+        body.columnconfigure(0, weight=3)
+        body.columnconfigure(1, weight=2)
+        body.rowconfigure(0, weight=1)
+
+        left = tk.Frame(body, bg=BG)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        tk.Label(left, text="加上字幕後的樣子", font=(FONT, 14, "bold"), bg=BG, fg=TEXT, anchor="w").pack(anchor="w")
+        tk.Label(
+            left,
+            text="預覽會用目前參數把字幕燒到畫面上。尺寸以 1920×1080 為準，其他解析度會等比縮放。",
+            font=(FONT, 9), bg=BG, fg=MUTED, anchor="w", justify="left", wraplength=640,
+        ).pack(anchor="w", pady=(4, 8))
+        preview_box = tk.Frame(left, bg="#111827", highlightbackground=BORDER, highlightthickness=1)
+        preview_box.pack(fill="both", expand=True)
+        self.timeline = tk.Canvas(
+            preview_box, height=34, bg="#111827", highlightthickness=0, bd=0, cursor="hand2",
+        )
+        self.timeline.pack(fill="x", side="top", padx=10, pady=(8, 0))
+        self.timeline.bind("<Configure>", lambda _e: self._paint_timeline())
+        self.timeline.bind("<Button-1>", self._on_timeline_press)
+        self.timeline.bind("<B1-Motion>", self._on_timeline_drag)
+        self.timeline.bind("<ButtonRelease-1>", self._on_timeline_release)
+        self.timeline.bind("<Motion>", self._on_timeline_hover)
+        self.timeline.bind("<Leave>", self._hide_timeline_tip)
+        self._tip_win = None
+        self._tip_label = None
+        self.canvas = tk.Canvas(preview_box, bg="#111827", highlightthickness=0, bd=0, cursor="fleur")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda _e: self._draw_preview())
+        self.canvas.bind("<MouseWheel>", self._on_preview_wheel)
+        self.canvas.bind("<ButtonPress-1>", self._on_preview_pan_start)
+        self.canvas.bind("<B1-Motion>", self._on_preview_pan_move)
+        self.canvas.bind("<ButtonRelease-1>", self._on_preview_pan_end)
+
+        nav = tk.Frame(left, bg=BG)
+        nav.pack(fill="x", pady=(8, 0))
+        Btn(nav, "上一句", command=lambda: self._shift_cue(-1), compact=True).pack(side="left")
+        Btn(nav, "下一句", command=lambda: self._shift_cue(1), compact=True).pack(side="left", padx=(8, 0))
+        tk.Label(nav, textvariable=self.cue_label, font=(FONT, 9), bg=BG, fg=MUTED, anchor="w").pack(
+            side="left", padx=(12, 0)
+        )
+        Btn(nav, "最長句", command=self._jump_longest_cue, compact=True).pack(side="right")
+        Btn(nav, "符合", command=self._reset_preview_zoom, compact=True).pack(side="right", padx=(0, 8))
+        tk.Label(nav, textvariable=self.zoom_label, font=(FONT, 9), bg=BG, fg=MUTED, width=5, anchor="e").pack(
+            side="right", padx=(0, 6)
+        )
+        Btn(nav, "放大", command=lambda: self._nudge_preview_zoom(1), compact=True).pack(side="right", padx=(0, 6))
+        Btn(nav, "縮小", command=lambda: self._nudge_preview_zoom(-1), compact=True).pack(side="right", padx=(0, 6))
+
+        right_wrap = tk.Frame(body, bg=BG)
+        right_wrap.grid(row=0, column=1, sticky="nsew")
+        scroll = ScrollArea(right_wrap)
+        scroll.pack(fill="both", expand=True)
+        form = tk.Frame(scroll.body, bg=BG)
+        form.pack(fill="x", padx=(0, 8), pady=(0, 8))
+        self._build_form(form)
+        scroll.bind_wheel()
+
+        for variable in (
+            self.font_label, self.font_size, self.bold, self.italic, self.primary_color, self.outline_color,
+            self.outline, self.shadow, self.alignment, self.offset_x, self.offset_y, self.pad_left,
+            self.pad_right, self.pad_v, self.wrap_width,
+        ):
+            variable.trace_add("write", self._on_style_changed)
+
+    def _build_form(self, form: tk.Frame) -> None:
+        presets = section(form, "設定組合", "可把常用參數存成命名組合，之後一鍵套用。")
+        row = tk.Frame(presets, bg=SURFACE)
+        row.pack(fill="x", pady=(8, 0))
+        self.preset_combo = ttk.Combobox(row, textvariable=self.preset_name, state="readonly", font=(FONT, 10))
+        self.preset_combo.pack(side="left", fill="x", expand=True)
+        Btn(row, "套用", command=self._apply_preset, compact=True).pack(side="left", padx=(8, 0))
+        preset_btns = tk.Frame(presets, bg=SURFACE)
+        preset_btns.pack(fill="x", pady=(8, 0))
+        Btn(preset_btns, "儲存成組合", command=self._save_preset, compact=True).pack(side="left")
+        Btn(preset_btns, "刪除組合", command=self._delete_preset, compact=True).pack(side="left", padx=(8, 0))
+        Btn(preset_btns, "還原成目前預設", command=self._restore_saved, compact=True).pack(side="left", padx=(8, 0))
+
+        font = section(form, "字體與樣式")
+        tk.Label(font, text="字體", font=(FONT, 9), bg=SURFACE, fg=MUTED, anchor="w").pack(anchor="w", pady=(8, 0))
+        ttk.Combobox(
+            font, textvariable=self.font_label, state="readonly", font=(FONT, 10),
+            values=[label for _name, label in SUBTITLE_FONTS],
+        ).pack(fill="x", pady=(4, 0))
+        self._scale_row(font, "字體大小", self.font_size, 16, 96)
+        flags = tk.Frame(font, bg=SURFACE)
+        flags.pack(fill="x", pady=(8, 0))
+        Check(flags, text="粗體", variable=self.bold).pack(side="left", padx=(0, 16))
+        Check(flags, text="斜體", variable=self.italic).pack(side="left")
+        self._color_row(font, "文字顏色", self.primary_color)
+        self._color_row(font, "外框顏色", self.outline_color)
+        self._scale_row(font, "外框粗細", self.outline, 0, 8, resolution=0.5)
+        self._scale_row(font, "陰影", self.shadow, 0, 8, resolution=0.5)
+
+        place = section(
+            form, "位置",
+            "先選字幕靠哪一邊，再用偏移微調。水平正值往右、負值往左；垂直正值往下、負值往上。",
+        )
+        grid = tk.Frame(place, bg=SURFACE)
+        grid.pack(anchor="w", pady=(8, 0))
+        self._align_btns: dict[int, tk.Label] = {}
+        for r, codes in enumerate(_ALIGN_GRID):
+            for c, code in enumerate(codes):
+                btn = tk.Label(
+                    grid, text=_ALIGN_LABELS[code], font=(FONT, 9), width=6, pady=6, cursor="hand2",
+                )
+                btn.grid(row=r, column=c, padx=3, pady=3)
+                btn.bind("<Button-1>", lambda _e, value=code: self.alignment.set(value))
+                self._align_btns[code] = btn
+        self.alignment.trace_add("write", lambda *_: self._paint_alignment())
+        self._paint_alignment()
+        self._scale_row(place, "水平偏移", self.offset_x, -400, 400)
+        self._scale_row(place, "垂直偏移", self.offset_y, -300, 300)
+
+        pad = section(
+            form, "留白與換行",
+            "留白決定字幕可以出現的範圍，對齊會貼齊這個範圍的邊緣或在範圍內置中。"
+            "每行最大寬度用來控制一行不要太長；若安全區放不下，會自動改短。中日文字算 2、英數算 1。",
+        )
+        self._scale_row(pad, "左邊留白", self.pad_left, 0, 400)
+        self._scale_row(pad, "右邊留白", self.pad_right, 0, 400)
+        self._scale_row(pad, "上下留白", self.pad_v, 0, 240)
+        Check(
+            pad, text="顯示留白範圍", variable=self.show_safe_mask, command=self._draw_preview,
+        ).pack(anchor="w", pady=(10, 0))
+        self._scale_row(pad, "每行最大寬度", self.wrap_width, 12, 120)
+        tk.Label(pad, textvariable=self.wrap_hint, font=(FONT, 9), bg=SURFACE, fg=MUTED, anchor="w", justify="left").pack(
+            anchor="w", pady=(6, 0)
+        )
+
+    def _scale_row(self, parent, title: str, variable, low, high, resolution=1) -> None:
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=(8, 0))
+        tk.Label(row, text=title, font=(FONT, 9), bg=SURFACE, fg=MUTED, width=12, anchor="w").pack(side="left")
+        scale = tk.Scale(
+            row, from_=low, to=high, orient="horizontal", variable=variable, resolution=resolution,
+            showvalue=False, bg=SURFACE, highlightthickness=0, troughcolor="#E5E7EB", bd=0,
+        )
+        scale.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        shown = tk.StringVar()
+        box = tk.Frame(row, bg=SURFACE, highlightbackground=FIELD_BORDER, highlightthickness=1)
+        box.pack(side="right")
+        entry = tk.Entry(
+            box, textvariable=shown, font=("Consolas", 10), width=6, justify="right",
+            relief="flat", bd=0, bg=SURFACE, fg=TEXT, insertbackground=TEXT, highlightthickness=0,
+        )
+        entry.pack(padx=6, pady=3)
+
+        def format_value(value) -> str:
+            if float(resolution) == 1:
+                return str(int(round(float(value))))
+            return f"{float(value):g}"
+
+        def sync_from_var(*_args):
+            if self._editing_entry is entry:
+                return
+            try:
+                shown.set(format_value(variable.get()))
+            except (tk.TclError, TypeError, ValueError):
+                pass
+
+        def restore() -> None:
+            self._editing_entry = None
+            try:
+                shown.set(format_value(variable.get()))
+            except (tk.TclError, TypeError, ValueError):
+                shown.set(format_value(low))
+
+        def commit(_event=None):
+            raw = shown.get().strip().translate(str.maketrans("０１２３４５６７８９．－＋", "0123456789.-+"))
+            raw = raw.replace(",", "").replace("＋", "+")
+            if raw in {"", "+", "-", ".", "+.", "-."}:
+                restore()
+                return "break" if _event is not None and getattr(_event, "keysym", "") == "Return" else None
+            try:
+                number = float(raw)
+            except ValueError:
+                restore()
+                return "break" if _event is not None and getattr(_event, "keysym", "") == "Return" else None
+            if float(resolution) == 1:
+                number = int(round(number))
+            else:
+                steps = round(number / float(resolution))
+                number = round(steps * float(resolution), 5)
+            number = max(low, min(high, number))
+            self._editing_entry = None
+            try:
+                current = variable.get()
+            except (tk.TclError, TypeError, ValueError):
+                current = None
+            if current != number:
+                variable.set(number)
+            shown.set(format_value(number))
+            if _event is not None and getattr(_event, "keysym", "") == "Return":
+                self.win.focus_set()
+                return "break"
+            return None
+
+        def on_focus_in(_event=None):
+            self._editing_entry = entry
+            box.configure(highlightbackground=PRIMARY)
+            entry.select_range(0, "end")
+
+        def on_focus_out(event=None):
+            box.configure(highlightbackground=FIELD_BORDER)
+            commit(event)
+
+        def nudge(direction: int):
+            raw = shown.get().strip().translate(str.maketrans("０１２３４５６７８９．－＋", "0123456789.-+"))
+            try:
+                base = float(raw)
+            except ValueError:
+                try:
+                    base = float(variable.get())
+                except (tk.TclError, TypeError, ValueError):
+                    base = float(low)
+            if float(resolution) == 1:
+                number = int(round(base)) + direction
+            else:
+                number = round(base + direction * float(resolution), 5)
+            number = max(low, min(high, number))
+            self._editing_entry = entry
+            variable.set(number)
+            shown.set(format_value(number))
+            entry.select_range(0, "end")
+            return "break"
+
+        variable.trace_add("write", sync_from_var)
+        sync_from_var()
+        self._entry_commits[entry] = commit
+        entry.bind("<FocusIn>", on_focus_in)
+        entry.bind("<FocusOut>", on_focus_out)
+        entry.bind("<Return>", commit)
+        entry.bind("<KP_Enter>", commit)
+        entry.bind("<Escape>", lambda _e: (restore(), self.win.focus_set()))
+        entry.bind("<Up>", lambda _e: nudge(1))
+        entry.bind("<Down>", lambda _e: nudge(-1))
+
+    def _color_row(self, parent, title: str, variable: tk.StringVar) -> None:
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=(8, 0))
+        tk.Label(row, text=title, font=(FONT, 9), bg=SURFACE, fg=MUTED, width=12, anchor="w").pack(side="left")
+        swatch = tk.Label(row, width=3, bg=variable.get(), highlightbackground=FIELD_BORDER, highlightthickness=1)
+        swatch.pack(side="left", padx=(0, 8))
+        Field(row, variable, font=("Consolas", 10)).pack(side="left", fill="x", expand=True)
+        chips = tk.Frame(parent, bg=SURFACE)
+        chips.pack(fill="x", pady=(4, 0))
+        tk.Label(chips, text="", font=(FONT, 9), bg=SURFACE, width=12).pack(side="left")
+        for color, label in _COLOR_CHIPS:
+            chip = tk.Label(chips, text=label, font=(FONT, 8), bg=color, fg="#111827" if color != "#000000" else "#FFFFFF",
+                            padx=8, pady=2, cursor="hand2", highlightbackground=FIELD_BORDER, highlightthickness=1)
+            chip.pack(side="left", padx=(0, 6))
+            chip.bind("<Button-1>", lambda _e, value=color: variable.set(value))
+
+        def paint(*_args):
+            color = variable.get().strip()
+            if re.fullmatch(r"#?[0-9A-Fa-f]{6}", color):
+                if not color.startswith("#"):
+                    color = f"#{color}"
+                try:
+                    swatch.configure(bg=color)
+                except tk.TclError:
+                    pass
+
+        variable.trace_add("write", paint)
+
+    def _paint_alignment(self) -> None:
+        current = int(self.alignment.get() or 2)
+        for code, btn in self._align_btns.items():
+            on = code == current
+            btn.configure(bg=PRIMARY if on else "#F3F4F6", fg="#FFFFFF" if on else TEXT)
+
+    def _commit_entry_if_click_outside(self, event) -> None:
+        entry = self._editing_entry
+        if entry is None:
+            return
+        widget = event.widget
+        if widget is entry:
+            return
+        commit = self._entry_commits.get(entry)
+        if commit is None:
+            return
+        commit()
+        try:
+            if self.win.focus_get() is entry:
+                self.win.focus_set()
+        except tk.TclError:
+            pass
+
+    def _current_style(self) -> SubtitleStyle:
+        font_name = _FONT_NAMES.get(self.font_label.get(), self.style.font_name)
+        return SubtitleStyle(
+            font_name=font_name,
+            font_size=self.font_size.get(),
+            bold=self.bold.get(),
+            italic=self.italic.get(),
+            primary_color=self.primary_color.get(),
+            outline_color=self.outline_color.get(),
+            outline=self.outline.get(),
+            shadow=self.shadow.get(),
+            alignment=self.alignment.get(),
+            offset_x=self.offset_x.get(),
+            offset_y=self.offset_y.get(),
+            pad_left=self.pad_left.get(),
+            pad_right=self.pad_right.get(),
+            pad_v=self.pad_v.get(),
+            wrap_width=self.wrap_width.get(),
+            wrap_auto=False,
+        ).clamp()
+
+    def _apply_style_to_form(self, style: SubtitleStyle) -> None:
+        current = style.clamp()
+        self._syncing = True
+        try:
+            self.font_label.set(_FONT_LABELS.get(current.font_name, current.font_name))
+            self.font_size.set(current.font_size)
+            self.bold.set(current.bold)
+            self.italic.set(current.italic)
+            self.primary_color.set(current.primary_color)
+            self.outline_color.set(current.outline_color)
+            self.outline.set(current.outline)
+            self.shadow.set(current.shadow)
+            self.alignment.set(current.alignment)
+            self.offset_x.set(current.offset_x)
+            self.offset_y.set(current.offset_y)
+            self.pad_left.set(current.pad_left)
+            self.pad_right.set(current.pad_right)
+            self.pad_v.set(current.pad_v)
+            self.wrap_width.set(current.wrap_width)
+        finally:
+            self._syncing = False
+        self._sync_wrap_hint()
+        self._schedule_preview()
+
+    def _sync_wrap_hint(self) -> None:
+        style = self._current_style()
+        width = wrap_width_for_style(style)
+        capacity = wrap_capacity_for_style(style)
+        hint = f"目前每行最多約 {width // 2} 字。安全區寬度大約可放 {capacity // 2} 字。"
+        if width < style.wrap_width:
+            hint += " 每行寬度已收到安全區能放下的範圍。"
+        self.wrap_hint.set(hint)
+
+    def _on_style_changed(self, *_args) -> None:
+        if self._syncing or self._closed:
+            return
+        self._sync_wrap_hint()
+        self._schedule_preview()
+
+    def _cue_time_text(self, seconds: float) -> str:
+        total = max(0, int(seconds))
+        minutes, secs = divmod(total, 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+    def _update_cue_label(self) -> None:
+        if not self.cues:
+            self.cue_label.set("")
+            return
+        cue = self.cues[self.cue_index]
+        self.cue_label.set(
+            f"第 {self.cue_index + 1} / {len(self.cues)} 句    {self._cue_time_text(cue.start)}"
+            f"    {cue_char_count(cue.text)} 字"
+        )
+
+    def _goto_cue(self, index: int, *, immediate: bool = True) -> None:
+        if not self.cues:
+            return
+        index = max(0, min(len(self.cues) - 1, int(index)))
+        changed = index != self.cue_index
+        self.cue_index = index
+        self._update_cue_label()
+        self._paint_timeline()
+        if not changed:
+            if immediate:
+                self._schedule_preview(immediate=True)
+            return
+        self._frame_key = None
+        self._schedule_preview(immediate=immediate)
+
+    def _shift_cue(self, delta: int) -> None:
+        self._goto_cue(self.cue_index + delta)
+
+    def _jump_longest_cue(self) -> None:
+        self._goto_cue(default_preview_cue_index(self.cues))
+
+    def _timeline_bounds(self) -> tuple[float, float, float]:
+        width = max(self.timeline.winfo_width(), 1)
+        pad = 10
+        usable = max(width - pad * 2, 1)
+        return pad, usable, width
+
+    def _timeline_span(self) -> tuple[float, float]:
+        if not self.cues:
+            return 0.0, 1.0
+        start = min(cue.start for cue in self.cues)
+        end = max(cue.end for cue in self.cues)
+        if end <= start:
+            end = start + 1.0
+        return start, end
+
+    def _cue_time_x(self, index: int) -> float:
+        pad, usable, _width = self._timeline_bounds()
+        start, end = self._timeline_span()
+        cue = self.cues[index]
+        ratio = (cue.start - start) / (end - start)
+        return pad + max(0.0, min(1.0, ratio)) * usable
+
+    def _cue_at_timeline_x(self, x: float) -> int:
+        if not self.cues:
+            return 0
+        pad, usable, _width = self._timeline_bounds()
+        start, end = self._timeline_span()
+        ratio = (float(x) - pad) / usable
+        stamp = start + max(0.0, min(1.0, ratio)) * (end - start)
+        best = 0
+        best_dist = abs(self.cues[0].start - stamp)
+        for index, cue in enumerate(self.cues):
+            dist = abs(cue.start - stamp)
+            if cue.start <= stamp <= cue.end:
+                dist = 0.0
+            if dist < best_dist:
+                best = index
+                best_dist = dist
+        return best
+
+    def _paint_timeline(self) -> None:
+        if self._closed or not hasattr(self, "timeline"):
+            return
+        canvas = self.timeline
+        canvas.delete("all")
+        pad, usable, width = self._timeline_bounds()
+        height = max(canvas.winfo_height(), 34)
+        mid = height // 2
+        canvas.create_line(pad, mid, pad + usable, mid, fill="#4B5563", width=4, capstyle="round")
+        if not self.cues:
+            return
+        current_x = self._cue_time_x(self.cue_index)
+        canvas.create_line(pad, mid, current_x, mid, fill=PRIMARY, width=4, capstyle="round")
+        if len(self.cues) <= 240:
+            for index in range(len(self.cues)):
+                x = self._cue_time_x(index)
+                canvas.create_line(x, mid - 5, x, mid + 5, fill="#9CA3AF")
+        canvas.create_oval(current_x - 6, mid - 6, current_x + 6, mid + 6, fill="#FFFFFF", outline=PRIMARY, width=2)
+        canvas.create_text(
+            pad, height - 2, text=self._cue_time_text(self._timeline_span()[0]),
+            fill="#9CA3AF", font=(FONT, 7), anchor="sw",
+        )
+        canvas.create_text(
+            pad + usable, height - 2, text=self._cue_time_text(self._timeline_span()[1]),
+            fill="#9CA3AF", font=(FONT, 7), anchor="se",
+        )
+
+    def _ensure_tip_win(self) -> None:
+        if self._tip_win is not None:
+            try:
+                if self._tip_win.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+        tip = tk.Toplevel(self.win)
+        tip.withdraw()
+        tip.overrideredirect(True)
+        tip.attributes("-topmost", True)
+        label = tk.Label(
+            tip, text="", font=(FONT, 8), bg="#111827", fg="#F9FAFB",
+            padx=8, pady=3, highlightbackground="#4B5563", highlightthickness=1,
+        )
+        label.pack()
+        self._tip_win = tip
+        self._tip_label = label
+
+    def _show_timeline_tip(self, event, index: int) -> None:
+        if not self.cues:
+            return
+        cue = self.cues[index]
+        text = f"第 {index + 1} 句  {self._cue_time_text(cue.start)} – {self._cue_time_text(cue.end)}"
+        self._ensure_tip_win()
+        self._tip_label.configure(text=text)
+        x = self.timeline.winfo_rootx() + int(event.x) + 12
+        y = self.timeline.winfo_rooty() + int(event.y) + 18
+        self._tip_win.geometry(f"+{x}+{y}")
+        self._tip_win.deiconify()
+        self._tip_win.lift()
+        self._tip_index = index
+
+    def _hide_timeline_tip(self, _event=None) -> None:
+        if self._timeline_dragging:
+            return
+        if self._tip_win is not None:
+            try:
+                self._tip_win.withdraw()
+            except tk.TclError:
+                pass
+        self._tip_index = None
+
+    def _on_timeline_hover(self, event) -> None:
+        if not self.cues:
+            return
+        self._show_timeline_tip(event, self._cue_at_timeline_x(event.x))
+
+    def _on_timeline_press(self, event) -> None:
+        if not self.cues:
+            return
+        self._timeline_dragging = True
+        index = self._cue_at_timeline_x(event.x)
+        self._show_timeline_tip(event, index)
+        self._goto_cue(index, immediate=False)
+
+    def _on_timeline_drag(self, event) -> None:
+        if not self.cues:
+            return
+        index = self._cue_at_timeline_x(event.x)
+        self._show_timeline_tip(event, index)
+        self._goto_cue(index, immediate=False)
+
+    def _on_timeline_release(self, event) -> None:
+        self._timeline_dragging = False
+        if self.cues:
+            index = self._cue_at_timeline_x(event.x)
+            self._goto_cue(index, immediate=True)
+            self._show_timeline_tip(event, index)
+
+    def _schedule_preview(self, immediate: bool = False) -> None:
+        if self._closed:
+            return
+        if self._after_id is not None:
+            try:
+                self.win.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        delay = 40 if immediate else 280
+        self._after_id = self.win.after(delay, self._start_preview)
+
+    def _start_preview(self) -> None:
+        self._after_id = None
+        if self._closed:
+            return
+        self._job += 1
+        job = self._job
+        style = self._current_style()
+        cue_index = self.cue_index
+        frame_key = (str(self.media), cue_index)
+        frame_path = self._work / f"frame_{cue_index}.png"
+        self.status.set("正在更新預覽…")
+
+        dest = self._work / f"preview_{job}.png"
+
+        def worker():
+            try:
+                with self._render_lock:
+                    info = render_subtitle_preview(
+                        self.media, self.subtitle, style, cue_index, dest, frame_path=frame_path,
+                    )
+                error = None
+            except Exception as exc:
+                info = None
+                error = str(exc)
+
+            def apply():
+                if self._closed or job != self._job:
+                    return
+                if error:
+                    self.status.set(f"預覽失敗：{error}")
+                    return
+                self._frame_key = frame_key
+                self._preview_path = dest
+                self.cues = load_preview_cues(self.subtitle, style)
+                self.cue_index = info["index"]
+                self._update_cue_label()
+                self._paint_timeline()
+                self._draw_preview()
+                self.status.set("調整參數後會自動更新預覽。儲存並套用後，下次開啟仍會沿用。")
+
+            try:
+                self.win.after(0, apply)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _enable_window_maximize(self) -> None:
+        self.win.resizable(True, True)
+        self.win.update_idletasks()
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            gwl_style = -16
+            style = ctypes.windll.user32.GetWindowLongW(hwnd, gwl_style)
+            style |= 0x00010000 | 0x00020000 | 0x00040000  # maximize, minimize, thick frame
+            ctypes.windll.user32.SetWindowLongW(hwnd, gwl_style, style)
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0,
+                0x0001 | 0x0002 | 0x0004 | 0x0020,  # nosize, nomove, nozorder, framechanged
+            )
+        except Exception:
+            pass
+
+    def _preview_fit_scale(self, image: tk.PhotoImage) -> float:
+        canvas_w = max(self.canvas.winfo_width(), 1)
+        canvas_h = max(self.canvas.winfo_height(), 1)
+        return min(canvas_w / max(image.width(), 1), canvas_h / max(image.height(), 1))
+
+    def _scale_photo(self, image: tk.PhotoImage, scale: float) -> tk.PhotoImage:
+        if abs(scale - 1.0) < 0.02:
+            return image
+        best_z, best_s, best_err = 1, 1, abs(scale - 1.0)
+        for denom in range(1, 9):
+            numer = max(1, int(round(scale * denom)))
+            err = abs(scale - numer / denom)
+            if err < best_err - 1e-6 or (abs(err - best_err) < 1e-6 and numer + denom < best_z + best_s):
+                best_z, best_s, best_err = numer, denom, err
+        scaled = image
+        if best_z != 1:
+            scaled = scaled.zoom(best_z, best_z)
+        if best_s != 1:
+            scaled = scaled.subsample(best_s, best_s)
+        return scaled
+
+    def _clamp_preview_pan(self, image_w: int, image_h: int) -> None:
+        canvas_w = max(self.canvas.winfo_width(), 1)
+        canvas_h = max(self.canvas.winfo_height(), 1)
+        max_x = max(0, (image_w - canvas_w) // 2)
+        max_y = max(0, (image_h - canvas_h) // 2)
+        self._pan_x = max(-max_x, min(max_x, self._pan_x))
+        self._pan_y = max(-max_y, min(max_y, self._pan_y))
+
+    def _nudge_preview_zoom(self, direction: int) -> None:
+        step = 0.25
+        self._zoom = max(0.5, min(4.0, round((self._zoom + direction * step) * 100) / 100))
+        if self._zoom <= 1.0:
+            self._pan_x = 0
+            self._pan_y = 0
+        self._draw_preview()
+
+    def _reset_preview_zoom(self) -> None:
+        self._zoom = 1.0
+        self._pan_x = 0
+        self._pan_y = 0
+        self._draw_preview()
+
+    def _on_preview_wheel(self, event) -> str:
+        self._nudge_preview_zoom(1 if event.delta > 0 else -1)
+        return "break"
+
+    def _on_preview_pan_start(self, event) -> None:
+        self._pan_drag = (event.x, event.y, self._pan_x, self._pan_y)
+
+    def _on_preview_pan_move(self, event) -> None:
+        if self._pan_drag is None or self._zoom <= 1.0:
+            return
+        start_x, start_y, pan_x, pan_y = self._pan_drag
+        self._pan_x = pan_x + (event.x - start_x)
+        self._pan_y = pan_y + (event.y - start_y)
+        self._draw_preview()
+
+    def _on_preview_pan_end(self, _event=None) -> None:
+        self._pan_drag = None
+
+    def _draw_preview(self) -> None:
+        if self._closed or not self._preview_path.is_file():
+            return
+        try:
+            source = tk.PhotoImage(file=str(self._preview_path))
+        except tk.TclError:
+            return
+        self._src_photo = source
+        canvas_w = max(self.canvas.winfo_width(), 1)
+        canvas_h = max(self.canvas.winfo_height(), 1)
+        scale = self._preview_fit_scale(source) * self._zoom
+        if source.width() * scale > 3840:
+            scale = 3840 / source.width()
+        image = self._scale_photo(source, scale)
+        self._photo = image
+        self._clamp_preview_pan(image.width(), image.height())
+        self.zoom_label.set(f"{int(round(self._zoom * 100))}%")
+        self.canvas.delete("all")
+        self.canvas.create_image(
+            canvas_w // 2 + self._pan_x,
+            canvas_h // 2 + self._pan_y,
+            image=image,
+        )
+        self._draw_safe_mask(image)
+
+    def _draw_safe_mask(self, image: tk.PhotoImage) -> None:
+        if not self.show_safe_mask.get():
+            return
+        canvas_w = max(self.canvas.winfo_width(), 1)
+        canvas_h = max(self.canvas.winfo_height(), 1)
+        image_w = max(image.width(), 1)
+        image_h = max(image.height(), 1)
+        origin_x = canvas_w // 2 + self._pan_x - image_w // 2
+        origin_y = canvas_h // 2 + self._pan_y - image_h // 2
+        left, right, top, bottom = subtitle_safe_box_pixels(self._current_style(), image_w, image_h)
+        x1 = origin_x + left
+        x2 = origin_x + right
+        y1 = origin_y + top
+        y2 = origin_y + bottom
+        image_right = origin_x + image_w
+        image_bottom = origin_y + image_h
+        shade = {"fill": "#020617", "stipple": "gray50", "outline": "", "width": 0}
+        self.canvas.create_rectangle(origin_x, origin_y, image_right, y1, **shade)
+        self.canvas.create_rectangle(origin_x, y2, image_right, image_bottom, **shade)
+        self.canvas.create_rectangle(origin_x, y1, x1, y2, **shade)
+        self.canvas.create_rectangle(x2, y1, image_right, y2, **shade)
+        self.canvas.create_rectangle(x1, y1, x2, y2, outline="#FDE68A", width=2)
+
+    def _refresh_presets(self) -> None:
+        names = [item["name"] for item in list_subtitle_presets()]
+        self.preset_combo.configure(values=names)
+        if self.preset_name.get() not in names:
+            self.preset_name.set(names[0] if names else "")
+
+    def _apply_preset(self) -> None:
+        name = self.preset_name.get().strip()
+        for item in list_subtitle_presets():
+            if item["name"] == name:
+                self._apply_style_to_form(SubtitleStyle.from_dict(item["style"]))
+                self.status.set(f"已套用組合「{name}」。若要下次開啟也用這組，請再按「儲存並套用」。")
+                return
+        messagebox.showinfo("提示", "請先選擇一組已儲存的設定。", parent=self.win)
+
+    def _save_preset(self) -> None:
+        name = simpledialog.askstring("儲存成組合", "請輸入這組字幕設定的名稱：", parent=self.win)
+        if name is None:
+            return
+        try:
+            save_subtitle_preset(name, self._current_style())
+        except RuntimeError as exc:
+            messagebox.showwarning("提示", str(exc), parent=self.win)
+            return
+        self.preset_name.set(name.strip())
+        self._refresh_presets()
+        self.status.set(f"已儲存組合「{name.strip()}」。")
+
+    def _delete_preset(self) -> None:
+        name = self.preset_name.get().strip()
+        if not name:
+            messagebox.showinfo("提示", "目前沒有可刪除的組合。", parent=self.win)
+            return
+        if not messagebox.askyesno("刪除組合", f"要刪除「{name}」嗎？", parent=self.win):
+            return
+        delete_subtitle_preset(name)
+        self._refresh_presets()
+        self.status.set(f"已刪除組合「{name}」。")
+
+    def _restore_saved(self) -> None:
+        self._apply_style_to_form(load_subtitle_style())
+        self.status.set("已還原成目前儲存的預設。")
+
+    def _save_default(self) -> None:
+        saved = save_subtitle_style(self._current_style())
+        self.on_saved(saved)
+        self.status.set("已儲存並套用。下次開啟程式會沿用這組字幕設定。")
+
+    def focus(self) -> None:
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        self._closed = True
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tip_win = None
+        if self._after_id is not None:
+            try:
+                self.win.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        for path in self._work.glob("*"):
+            path.unlink(missing_ok=True)
+        try:
+            self._work.rmdir()
+        except OSError:
+            pass
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -596,6 +1516,7 @@ class App:
         root.minsize(920, 700)
         apply_theme(root)
         DEFAULT_DOWNLOADS.mkdir(parents=True, exist_ok=True)
+        self.mux_style = load_subtitle_style()
 
         self.update_info: UpdateInfo | None = None
         self._update_dialog: UpdateDialog | None = None
@@ -660,6 +1581,7 @@ class App:
         self.mux_last = DEFAULT_DOWNLOADS
         self._busy = {"dl": False, "whisper": False, "translate": False, "mux": False}
         self._auth_dialog: AuthDialog | None = None
+        self._subtitle_dialog: SubtitlePreviewDialog | None = None
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._start_update_check()
 
@@ -707,6 +1629,9 @@ class App:
         if self._auth_dialog is not None:
             self._auth_dialog.close()
             self._auth_dialog = None
+        if self._subtitle_dialog is not None:
+            self._subtitle_dialog.close()
+            self._subtitle_dialog = None
         if self._update_dialog is not None:
             try:
                 if self._update_dialog.win.winfo_exists():
@@ -845,6 +1770,41 @@ class App:
         variable.trace_add("write", paint)
         paint()
 
+    def _linked_line(self, parent, pieces, *, bg=SURFACE, fg=TEXT) -> None:
+        row = tk.Frame(parent, bg=bg)
+        row.pack(anchor="w", fill="x", pady=(6, 0))
+        font = (FONT, 9)
+        box = tk.Text(
+            row, font=font, bg=bg, fg=fg, wrap="word", relief="flat", bd=0,
+            highlightthickness=0, padx=0, pady=0, height=1, cursor="arrow",
+            takefocus=0, spacing1=0, spacing3=0,
+        )
+        box.pack(fill="x")
+        for text, url in pieces:
+            if url:
+                tag = f"url:{url}"
+                box.insert("end", text, tag)
+                box.tag_configure(tag, foreground=PRIMARY, underline=True)
+                box.tag_bind(tag, "<Button-1>", lambda _event, target=url: webbrowser.open(target))
+                box.tag_bind(tag, "<Enter>", lambda _event, widget=box: widget.configure(cursor="hand2"))
+                box.tag_bind(tag, "<Leave>", lambda _event, widget=box: widget.configure(cursor="arrow"))
+            else:
+                box.insert("end", text)
+        box.configure(state="disabled")
+
+        def fit(_event=None):
+            if not box.winfo_exists():
+                return
+            width = max(row.winfo_width(), 200)
+            char_w = max(tkfont.Font(font=font).measure("字"), 1)
+            box.configure(width=max(width // char_w, 20))
+            box.configure(state="normal")
+            lines = int(box.tk.call(box._w, "count", "-update", "-displaylines", "1.0", "end") or 1)
+            box.configure(height=max(lines, 1), state="disabled")
+
+        row.bind("<Configure>", fit)
+        box.after_idle(fit)
+
     def _callout(self, parent, variable: tk.StringVar) -> None:
         box = tk.Frame(parent, bg="#EFF6FF", highlightbackground="#DBEAFE", highlightthickness=1)
         tk.Label(
@@ -913,8 +1873,13 @@ class App:
     def _finish_ok(self, title: str, message: str):
         self.root.after(0, lambda: messagebox.showinfo(title, message))
 
-    def _finish_error(self, message: str):
-        self.root.after(0, lambda: messagebox.showerror("錯誤", message))
+    def _finish_error(self, message: str, open_auth: bool = False):
+        def show():
+            messagebox.showerror("錯誤", message)
+            if open_auth:
+                self._open_auth_dialog()
+
+        self.root.after(0, show)
 
     def _watch_stop(self, exc: Exception, report) -> bool:
         if isinstance(exc, JobStopped) or is_stopped(exc):
@@ -926,7 +1891,8 @@ class App:
             return True
         text = str(exc).strip() or exc.__class__.__name__
         report("失敗：" + text)
-        self._finish_error(text if len(text) < 900 else text[:900] + "...")
+        shown = text if len(text) < 900 else text[:900] + "..."
+        self._finish_error(shown, open_auth=_is_auth_problem(text))
         return False
 
     def _build_download(self, page, form, scroll):
@@ -965,7 +1931,12 @@ class App:
             login_row, textvariable=self.auth_summary, font=(FONT, 9), bg=SURFACE, fg=TEXT,
             anchor="w", justify="left",
         ).pack(side="left", fill="x", expand=True)
-        Btn(login_row, "管理憑證", command=self._open_auth_dialog, compact=True).pack(side="right", padx=(12, 0))
+        Btn(login_row, "管理登入憑證", command=self._open_auth_dialog, variant="primary").pack(side="right", padx=(12, 0))
+        tk.Label(
+            source,
+            text="會員限定、需要登入，或同步失敗時，請按右邊的「管理登入憑證」。",
+            font=(FONT, 9), bg=SURFACE, fg=MUTED, anchor="w", justify="left", wraplength=860,
+        ).pack(anchor="w", pady=(6, 0))
 
         output = section(form, "要下載什麼")
         picks = tk.Frame(output, bg=SURFACE)
@@ -1022,10 +1993,8 @@ class App:
 
         flags = tk.Frame(options, bg=SURFACE)
         flags.pack(anchor="w", pady=(8, 0))
-        self.reuse_mp3 = tk.BooleanVar(value=True)
         self.overwrite_srt = tk.BooleanVar(value=False)
         self.transcribe_clean = tk.BooleanVar(value=False)
-        Check(flags, text="已有 MP3 就直接用", variable=self.reuse_mp3).pack(side="left", padx=(0, 16))
         Check(flags, text="覆蓋產出字幕", variable=self.overwrite_srt).pack(side="left", padx=(0, 16))
         self.transcribe_clean_btn = Check(flags, text="去除口語贅詞", variable=self.transcribe_clean)
         self.transcribe_clean_btn.pack(side="left")
@@ -1051,9 +2020,51 @@ class App:
         scroll.bind_wheel()
 
     def _build_translate(self, page, form, scroll):
+        self.tr_mode_hint = tk.StringVar()
+        tk.Label(
+            form,
+            textvariable=self.tr_mode_hint,
+            font=(FONT, 10), bg=BG, fg="#4B5563", anchor="w", justify="left", wraplength=860,
+        ).pack(anchor="w", pady=(0, 8))
+        self.tr_ai_guide = tk.Frame(form, bg=BG)
+        guide = section(
+            self.tr_ai_guide,
+            "接下來怎麼做",
+            "左下角的按鈕只會複製提示，不會開始翻譯。請依這個順序：",
+        )
+        tk.Label(
+            guide, text="1. 確認下面已選好原文字幕，並選好原文和譯文語言。",
+            font=(FONT, 9), bg=SURFACE, fg=TEXT, anchor="w", justify="left", wraplength=820,
+        ).pack(anchor="w", pady=(6, 0))
+        self._linked_line(
+            guide,
+            (
+                ("2. 按左下角「複製提示給其他 AI」。打開 ", None),
+                ("Gemini", "https://gemini.google.com/"),
+                ("、", None),
+                ("ChatGPT", "https://chatgpt.com/"),
+                (" 或 ", None),
+                ("Claude", "https://claude.ai/"),
+                ("，貼上提示，並把這份原文字幕一起附上。", None),
+            ),
+        )
+        for line in (
+            "3. 等 AI 交出雙語字幕後，把檔案存下來。若它拆成多個檔，再回到這裡合併。",
+            "4. 存好或合併後的字幕，再到第四步封入影片。",
+        ):
+            tk.Label(
+                guide, text=line, font=(FONT, 9), bg=SURFACE, fg=TEXT,
+                anchor="w", justify="left", wraplength=820,
+            ).pack(anchor="w", pady=(6, 0))
         source = section(form, "純原文字幕檔")
+        self.tr_source_box = source.master.master
         self.tr_path = tk.StringVar()
         self._entry_row(source, self.tr_path, "選擇檔案", self._choose_subtitle, font=("Consolas", 11))
+        self.tr_source_hint = tk.StringVar()
+        tk.Label(
+            source, textvariable=self.tr_source_hint, font=(FONT, 9), bg=SURFACE, fg=MUTED,
+            anchor="w", justify="left", wraplength=820,
+        ).pack(anchor="w", pady=(6, 0))
 
         self.tr_mode = tk.StringVar(value="ai")
         method_choice(
@@ -1064,9 +2075,9 @@ class App:
                     "ai",
                     "交給其他 AI",
                     "推薦",
-                    "依檔名和翻譯方向組成通用提示。複製後連同原文 SRT 交給其他 AI，補足背景知識，並以全文上下文翻譯。",
+                    "這個程式不會自己翻譯。複製提示後，把提示和原文字幕交給 Gemini、ChatGPT 或 Claude。",
                 ),
-                ("google", "Google 翻譯", "", "交給 Google 機翻，效果較差。"),
+                ("google", "Google 翻譯", "", "按左下角「開始翻譯」後，由這個程式直接產出譯文。效果較差。"),
             ],
         )
 
@@ -1094,11 +2105,22 @@ class App:
         extra = tk.Frame(form, bg=BG)
         extra.pack(fill="x")
         self.tr_ai_extra = tk.Frame(extra, bg=BG)
-        Btn(self.tr_ai_extra, "合併多個檔案成 SRT", command=self._merge_ai_subtitles, compact=True).pack(
-            anchor="w", pady=(0, 8)
+        self.tr_word_prompt_hint = tk.Label(
+            self.tr_ai_extra,
+            text="這份來源是 Transcribe 逐詞稿。若要讓 AI 自己斷句，改按「複製逐詞版本提示」，並附上這份逐詞檔。",
+            font=(FONT, 9), bg=BG, fg=MUTED, anchor="w", justify="left", wraplength=860,
         )
         self.tr_word_prompt_btn = Btn(
             self.tr_ai_extra, "複製逐詞版本提示", command=self._copy_word_prompt, compact=True,
+        )
+        merge = section(
+            self.tr_ai_extra,
+            "AI 若拆成多個檔",
+            "只有 AI 一次交出好幾個字幕檔時才需要合併。只有一個檔就不用按。",
+        )
+        self.tr_merge_box = merge.master.master
+        Btn(merge, "合併多個檔案成 SRT", command=self._merge_ai_subtitles, compact=True).pack(
+            anchor="w", pady=(8, 0)
         )
         self.tr_path.trace_add("write", lambda *_: self._sync_word_prompt_button())
         self.tr_google_extra = tk.Frame(extra, bg=BG)
@@ -1106,7 +2128,7 @@ class App:
 
         self.tr_status, self.tr_log = self._log_box(form)
         self.tr_start, self.tr_stop_btn, _pause = self._actions(
-            page, "複製給 AI 的提示", self._copy_translate_prompt, self._stop_translate,
+            page, "複製提示給其他 AI", self._copy_translate_prompt, self._stop_translate,
             lambda: self._open(self.translate_last), self.tr_status,
         )
         self.tr_mode.trace_add("write", self._sync_translate_mode)
@@ -1140,6 +2162,20 @@ class App:
         self._mux_name_auto = ""
         Field(name_row, self.mux_name).pack(side="left", fill="x", expand=True, padx=(8, 8))
         tk.Label(name_row, text=".mp4", font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT).pack(side="left")
+
+        style_box = section(
+            form, "字幕樣式",
+            "可預覽字體、位置、留白與換行。儲存後會成為下次開啟的預設。",
+        )
+        self.mux_style_summary = tk.StringVar(value="")
+        style_row = tk.Frame(style_box, bg=SURFACE)
+        style_row.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            style_row, textvariable=self.mux_style_summary, font=(FONT, 9), bg=SURFACE, fg=TEXT,
+            anchor="w", justify="left", wraplength=680,
+        ).pack(side="left", fill="x", expand=True)
+        Btn(style_row, "預覽與設定字幕", command=self._open_subtitle_preview, compact=True).pack(side="right", padx=(8, 0))
+        self._refresh_mux_style_summary()
 
         self.mux_status, self.mux_log = self._log_box(form)
         self.mux_start, self.mux_stop_btn, _pause = self._actions(
@@ -1210,6 +2246,45 @@ class App:
             self.mux_srt.set(selected)
             self.mux_last = Path(selected).parent
 
+
+    def _refresh_mux_style_summary(self) -> None:
+        if hasattr(self, "mux_style_summary"):
+            self.mux_style_summary.set(self.mux_style.summary())
+
+    def _on_subtitle_style_saved(self, style: SubtitleStyle) -> None:
+        self.mux_style = style.clamp()
+        self._refresh_mux_style_summary()
+
+    def _open_subtitle_preview(self) -> None:
+        media_raw = self.mux_media.get().strip().strip('"')
+        srt_raw = self.mux_srt.get().strip().strip('"')
+        if not media_raw or not srt_raw:
+            messagebox.showwarning("提示", "請先選擇影片（或 MP3）和字幕檔，才能預覽字幕樣式。")
+            return
+        media = Path(media_raw)
+        subtitle = Path(srt_raw)
+        if not media.exists():
+            messagebox.showwarning("提示", f"找不到影片或聲音檔：\n{media}")
+            return
+        if not subtitle.exists():
+            messagebox.showwarning("提示", f"找不到字幕檔：\n{subtitle}")
+            return
+        if self._subtitle_dialog is not None:
+            try:
+                if self._subtitle_dialog.win.winfo_exists():
+                    self._subtitle_dialog.focus()
+                    return
+            except tk.TclError:
+                pass
+            self._subtitle_dialog = None
+        try:
+            self._subtitle_dialog = SubtitlePreviewDialog(
+                self.root, media, subtitle, self.mux_style, self._on_subtitle_style_saved,
+            )
+        except Exception as exc:
+            self._subtitle_dialog = None
+            messagebox.showwarning("提示", str(exc))
+
     def _sync_mux_preview(self):
         raw = self.mux_media.get().strip().strip('"')
         srt_raw = self.mux_srt.get().strip().strip('"')
@@ -1238,16 +2313,29 @@ class App:
         use_ai = self.tr_mode.get() != "google"
         if use_ai:
             self.tr_google_extra.pack_forget()
+            self.tr_ai_guide.pack(fill="x", before=self.tr_source_box)
             self.tr_ai_extra.pack(fill="x")
+            self.tr_mode_hint.set("這個步驟不會在程式裡翻譯。請複製提示，連同原文字幕交給其他 AI，再把對方產出的字幕拿回來。")
+            self.tr_source_hint.set("複製提示後，要把這份檔案一起附給其他 AI。")
         else:
+            self.tr_ai_guide.pack_forget()
             self.tr_ai_extra.pack_forget()
             self.tr_google_extra.pack(fill="x")
+            self.tr_mode_hint.set("這個步驟會用 Google 翻譯，直接產出譯文檔和雙語對照檔。")
+            self.tr_source_hint.set("選好字幕後，按左下角「開始翻譯」。")
         if getattr(self, "_busy", {}).get("translate"):
             return
         if use_ai:
-            self.tr_start.config(text="複製給 AI 的提示", command=self._copy_translate_prompt, state="normal")
+            self.tr_start.config(text="複製提示給其他 AI", command=self._copy_translate_prompt, state="normal")
+            self.tr_stop_btn.pack_forget()
+            if self.tr_status.get() in {"", "準備就緒", "請先按「開始翻譯」"}:
+                self.tr_status.set("請先複製提示")
         else:
             self.tr_start.config(text="開始翻譯", command=self.start_translate, state="normal")
+            if not self.tr_stop_btn.winfo_ismapped():
+                self.tr_stop_btn.pack(side="left", padx=(8, 0), after=self.tr_start)
+            if self.tr_status.get() in {"", "準備就緒", "請先複製提示"}:
+                self.tr_status.set("請先按「開始翻譯」")
         self._sync_word_prompt_button()
 
     def _sync_translate_preview(self):
@@ -1265,15 +2353,36 @@ class App:
         button = getattr(self, "tr_word_prompt_btn", None)
         if button is None:
             return
+        hint = getattr(self, "tr_word_prompt_hint", None)
+        before = getattr(self, "tr_merge_box", None)
         if self.tr_mode.get() != "google" and self._subtitle_names_transcribe():
-            button.pack(anchor="w", pady=(0, 8))
+            if hint is not None:
+                hint.pack(anchor="w", pady=(0, 4), before=before)
+            button.pack(anchor="w", pady=(0, 8), before=before)
         else:
+            if hint is not None:
+                hint.pack_forget()
             button.pack_forget()
 
+    def _require_translate_source(self) -> Path | None:
+        raw = self.tr_path.get().strip().strip('"')
+        if not raw:
+            messagebox.showwarning("提示", "請先選擇原文字幕，再複製提示。")
+            return None
+        path = Path(raw)
+        if not path.exists():
+            messagebox.showwarning("提示", f"找不到字幕檔：\n{path}")
+            return None
+        self.translate_last = path.parent
+        return path
+
     def _copy_prompt(self, builder, kind: str):
+        path = self._require_translate_source()
+        if path is None:
+            return
         source = self.tr_lang.get()
         target = self.tr_target.get()
-        subtitle_raw = self.tr_path.get()
+        subtitle_raw = str(path)
         text = builder(source, target, subtitle_raw)
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
@@ -1281,10 +2390,14 @@ class App:
         src_name = _SOURCE_PROMPT_PROFILES.get(match_code(source, TRANSLATE_LANGS) or "ja", _SOURCE_PROMPT_PROFILES["auto"])["name"]
         tgt_name = _resolve_target_prompt(target)["display"]
         video_name = _prompt_video_name(subtitle_raw)
-        if video_name:
-            self.tr_status.set(f"已複製{kind}（{src_name} → {tgt_name}，{video_name}）")
-        else:
-            self.tr_status.set(f"已複製{kind}（{src_name} → {tgt_name}）")
+        copied = f"已複製{kind}（{src_name} → {tgt_name}，{video_name}）" if video_name else f"已複製{kind}（{src_name} → {tgt_name}）"
+        next_step = (
+            f"下一步：打開其他 AI，貼上這段{kind}，並附上「{path.name}」。"
+            "AI 交出字幕後，若拆成多個檔，再按「合併多個檔案成 SRT」。"
+        )
+        self.tr_status.set("提示已複製。請到其他 AI 貼上，並附上原文字幕。")
+        self.tr_log.insert("end", copied + "\n" + next_step + "\n")
+        self.tr_log.see("end")
 
     def _copy_translate_prompt(self):
         self._copy_prompt(ai_subtitle_prompt, "提示")
@@ -1572,7 +2685,6 @@ class App:
             messagebox.showwarning("提示", "請從清單選擇一個模型。")
             return
         prompt = self.whisper_prompt.get()
-        reuse_mp3 = bool(self.reuse_mp3.get())
         overwrite_srt = bool(self.overwrite_srt.get())
         transcript_mode = "clean" if self.transcribe_clean.get() and is_cohere_transcribe(model_size) else "verbatim"
         report = self._report(self.whisper_status, self.whisper_log)
@@ -1583,7 +2695,7 @@ class App:
                 if not ok:
                     return
                 srt_path = transcribe_source(
-                    source, is_url, base, language, model_size, prompt, reuse_mp3, overwrite_srt, report, self.whisper_stop,
+                    source, is_url, base, language, model_size, prompt, overwrite_srt, report, self.whisper_stop,
                     skip_env_check=True,
                     transcript_mode=transcript_mode,
                     force_cpu=force_cpu,
@@ -1653,12 +2765,13 @@ class App:
             messagebox.showwarning("提示", "請填輸出檔名。")
             return
         size = match_burn_size(self.mux_size.get())
+        style = self.mux_style.clamp()
         report = self._report(self.mux_status, self.mux_log)
 
         def worker():
             try:
                 output = mux_subtitle(
-                    media, subtitle, report, self.mux_stop, size=size, output_stem=output_stem,
+                    media, subtitle, report, self.mux_stop, size=size, output_stem=output_stem, style=style,
                 )
                 self.mux_last = output.parent
                 report(f"完成：{output.name}")

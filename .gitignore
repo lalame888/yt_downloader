@@ -11,6 +11,8 @@ downloads/
 auth_store/
 cookies.txt
 browser_profile/
+settings.json
+settings.json.tmp
 *.ffmpeg.log
 *.part.mp4
 *.part.mkv

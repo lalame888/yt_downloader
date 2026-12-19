@@ -100,7 +100,14 @@ def probe_video(
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:
             if for_record and _is_waiting_live_error(exc):
-                return VideoInfo(title="", url=url, site=site, is_live=False, live_status="is_upcoming")
+                return VideoInfo(
+                    title="",
+                    url=url,
+                    site=site,
+                    is_live=False,
+                    live_status="is_upcoming",
+                    cookie_invalid=ydl_logger.cookie_invalid,
+                )
             _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
         if not isinstance(info, dict):
             raise RuntimeError("無法取得影片資訊。")
@@ -155,6 +162,7 @@ def probe_video(
             is_multi_video=is_multi_video,
             entry_count=entry_count,
             release_timestamp=release_timestamp,
+            cookie_invalid=ydl_logger.cookie_invalid,
         )
     finally:
         if cookie_tmp is not None:
@@ -198,6 +206,26 @@ def match_video_quality(text: str) -> str:
     return "best"
 
 
+def _youtube_http_403(exc: BaseException) -> bool:
+    return "http error 403" in str(exc).lower()
+
+
+def _login_for_public_youtube(site: str, login: str, cookie_invalid: bool, on_progress) -> str:
+    """失效的 YouTube Cookie 會讓公開影片的下載被拒。讀得到影片時改以未登入繼續。"""
+    login = match_login(login)
+    if site != SITE_YOUTUBE or not cookie_invalid or login == "none":
+        return login
+    _emit(on_progress, "YouTube 登入已失效。這部影片不需登入，改以未登入方式繼續。")
+    return "none"
+
+
+def _strip_cookie_opts(opts: dict, cookie_tmp: Path | None) -> None:
+    opts.pop("cookiefile", None)
+    opts.pop("cookiesfrombrowser", None)
+    if cookie_tmp is not None:
+        cookie_tmp.unlink(missing_ok=True)
+
+
 def _mp4_format(quality: str) -> str:
     height = {"1080": 1080, "720": 720, "480": 480}.get(quality)
     if not height:
@@ -233,6 +261,7 @@ def _download_one(
     login: str = "none",
     cookie_file: str | None = None,
     is_live: bool = False,
+    cookie_invalid: bool = False,
     *,
     recording: bool = False,
     from_start: bool = False,
@@ -304,6 +333,8 @@ def _download_one(
             opts["fragment_retries"] = 20
         else:
             opts["concurrent_fragment_downloads"] = 4
+    login_for_error = match_login(login)
+    login = _login_for_public_youtube(site, login, cookie_invalid, on_progress)
     cookie_tmp = _use_login(opts, login, cookie_file, url=url)
     metadata = {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": False}
     if kind == "MP4":
@@ -421,7 +452,12 @@ def _download_one(
                 except JobStopped:
                     raise
                 except Exception as retry_exc:
-                    _reraise_download(retry_exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
+                    _reraise_download(
+                        retry_exc,
+                        site=site,
+                        login=login_for_error,
+                        cookie_invalid=cookie_invalid or ydl_logger.cookie_invalid,
+                    )
             elif (
                 site == SITE_YOUTUBE
                 and "requested format is not available" in str(exc).lower()
@@ -436,9 +472,43 @@ def _download_one(
                 except JobStopped:
                     raise
                 except Exception as retry_exc:
-                    _reraise_download(retry_exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
+                    _reraise_download(
+                        retry_exc,
+                        site=site,
+                        login=login_for_error,
+                        cookie_invalid=cookie_invalid or ydl_logger.cookie_invalid,
+                    )
+            elif (
+                site == SITE_YOUTUBE
+                and match_login(login) != "none"
+                and (
+                    cookie_invalid
+                    or ydl_logger.cookie_invalid
+                    or _youtube_http_403(exc)
+                )
+            ):
+                _emit(on_progress, "YouTube 拒絕目前的登入下載，改以未登入方式重試...")
+                _strip_cookie_opts(opts, cookie_tmp)
+                cookie_tmp = None
+                login = "none"
+                try:
+                    attempt(opts)
+                except JobStopped:
+                    raise
+                except Exception as retry_exc:
+                    _reraise_download(
+                        retry_exc,
+                        site=site,
+                        login=login_for_error,
+                        cookie_invalid=True,
+                    )
             else:
-                _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
+                _reraise_download(
+                    exc,
+                    site=site,
+                    login=login_for_error,
+                    cookie_invalid=cookie_invalid or ydl_logger.cookie_invalid,
+                )
 
         if recording and stop_event is not None and stop_event.is_set():
             raise JobStopped("已停止")
@@ -557,6 +627,7 @@ def _download_multi(
     cookie_file: str | None = None,
     page_url: str = "",
     expected_count: int = 0,
+    cookie_invalid: bool = False,
 ) -> Path:
     import yt_dlp
 
@@ -602,6 +673,8 @@ def _download_multi(
     _apply_js_runtime(opts, site)
     if site == SITE_TWITCASTING:
         opts["hls_prefer_native"] = False
+    login_for_error = match_login(login)
+    login = _login_for_public_youtube(site, login, cookie_invalid, on_progress)
     cookie_tmp = _use_login(opts, login, cookie_file, url=url)
     if kind == "MP4":
         quality = match_video_quality(quality)
@@ -624,7 +697,36 @@ def _download_multi(
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
         except Exception as exc:
-            _reraise_download(exc, site=site, login=login, cookie_invalid=ydl_logger.cookie_invalid)
+            if (
+                site == SITE_YOUTUBE
+                and match_login(login) != "none"
+                and (
+                    cookie_invalid
+                    or ydl_logger.cookie_invalid
+                    or _youtube_http_403(exc)
+                )
+            ):
+                _emit(on_progress, "YouTube 拒絕目前的登入下載，改以未登入方式重試...")
+                _strip_cookie_opts(opts, cookie_tmp)
+                cookie_tmp = None
+                login = "none"
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        ydl.download([url])
+                except Exception as retry_exc:
+                    _reraise_download(
+                        retry_exc,
+                        site=site,
+                        login=login_for_error,
+                        cookie_invalid=True,
+                    )
+            else:
+                _reraise_download(
+                    exc,
+                    site=site,
+                    login=login_for_error,
+                    cookie_invalid=cookie_invalid or ydl_logger.cookie_invalid,
+                )
 
         parts = sorted(
             path
@@ -663,6 +765,7 @@ def download_media(
     entry_count: int = 1,
     is_live: bool = False,
     live_status: str = "",
+    cookie_invalid: bool = False,
 ) -> DownloadResult:
     if not want_mp4 and not want_mp3:
         raise RuntimeError("請至少勾選 MP4 或 MP3。")
@@ -681,6 +784,8 @@ def download_media(
         entry_count = probed.entry_count
         is_live = probed.is_live
         live_status = probed.live_status
+        cookie_invalid = probed.cookie_invalid
+    login = _login_for_public_youtube(site, login, cookie_invalid, on_progress)
     title = safe_title(title, limit=140)
     folder = _output_folder(base_dir, title)
     _emit(on_progress, f"輸出資料夾：{folder}")
@@ -695,13 +800,13 @@ def download_media(
             result.mp4 = _download_multi(
                 url, folder, title, "MP4", on_progress, stop_event,
                 quality=match_video_quality(video_quality), login=login, cookie_file=cookie_file,
-                page_url=page_url, expected_count=entry_count,
+                page_url=page_url, expected_count=entry_count, cookie_invalid=cookie_invalid,
             )
         else:
             result.mp4 = _download_one(
                 url, folder, title, "MP4", on_progress, stop_event,
                 quality=match_video_quality(video_quality), login=login, cookie_file=cookie_file,
-                is_live=is_live,
+                is_live=is_live, cookie_invalid=cookie_invalid,
             )
 
     if want_mp3:
@@ -722,11 +827,12 @@ def download_media(
                         url, folder, title, "MP3", on_progress, stop_event,
                         login=login, cookie_file=cookie_file,
                         page_url=page_url, expected_count=entry_count,
+                        cookie_invalid=cookie_invalid,
                     )
                 else:
                     result.mp3 = _download_one(
                         url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
-                        is_live=is_live,
+                        is_live=is_live, cookie_invalid=cookie_invalid,
                     )
         else:
             if is_multi_video:
@@ -734,11 +840,12 @@ def download_media(
                     url, folder, title, "MP3", on_progress, stop_event,
                     login=login, cookie_file=cookie_file,
                     page_url=page_url, expected_count=entry_count,
+                    cookie_invalid=cookie_invalid,
                 )
             else:
                 result.mp3 = _download_one(
                     url, folder, title, "MP3", on_progress, stop_event, login=login, cookie_file=cookie_file,
-                    is_live=is_live,
+                    is_live=is_live, cookie_invalid=cookie_invalid,
                 )
         if result.mp3 and page_url:
             try:

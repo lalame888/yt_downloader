@@ -7,7 +7,15 @@ import time
 
 from workbench.common import DownloadResult, JobStopped, _check_stop, _emit, safe_title
 from workbench.config import SITE_YOUTUBE
-from workbench.download import _download_one, _output_folder, download_media, live_phase, match_video_quality, probe_video
+from workbench.download import (
+    _download_one,
+    _login_for_public_youtube,
+    _output_folder,
+    download_media,
+    live_phase,
+    match_video_quality,
+    probe_video,
+)
 from workbench.ffmpeg_run import extract_mp3, write_mp3_comment
 from workbench.login import VideoInfo, _LOGIN_BROWSERS, _announce_login, detect_source_site, login_label, match_login, site_label
 from workbench.record_support import _folder_media_size, _terminate_ffmpeg_children, prefix_record_span
@@ -141,6 +149,7 @@ def record_livestream(
                 entry_count=probed.entry_count,
                 is_live=False,
                 live_status=probed.live_status,
+                cookie_invalid=probed.cookie_invalid,
             )
         if phase == "live":
             break
@@ -156,6 +165,7 @@ def record_livestream(
         _sleep_record_controls(8, stop_event, pause_event, on_progress, hold)
 
     assert probed is not None
+    login = _login_for_public_youtube(site, login, probed.cookie_invalid, on_progress)
     title = safe_title(probed.title or "直播", limit=140)
     folder = _output_folder(base_dir, title)
     page_url = probed.url or url.strip()
@@ -204,6 +214,7 @@ def record_livestream(
                     login=login,
                     cookie_file=cookie_file,
                     is_live=True,
+                    cookie_invalid=probed.cookie_invalid,
                     recording=True,
                     from_start=from_start,
                     pause_event=pause_event,

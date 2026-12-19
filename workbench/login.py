@@ -89,6 +89,7 @@ class VideoInfo:
     is_multi_video: bool = False
     entry_count: int = 1
     release_timestamp: float | None = None
+    cookie_invalid: bool = False
 
 
 LOGIN_CHOICES = (
@@ -502,24 +503,24 @@ def _reraise_download(
                 if saved_cookie_path(site) is None:
                     raise RuntimeError(
                         "TwitCasting 直播存檔需要登入才能下載。"
-                        "請點「管理登入憑證」同步或匯入 TwitCasting 登入。"
+                        "請在「管理登入憑證」用瀏覽器同步 TwitCasting 登入。"
                     ) from exc
                 raise RuntimeError(
                     "抓不到 TwitCasting 影片串流。已存的 TwitCasting 登入憑證可能已過期，或該帳號沒有觀看權限。"
-                    "請點「管理登入憑證」重新同步或匯入一次。"
+                    "請在「管理登入憑證」用瀏覽器重新同步一次。"
                 ) from exc
             if login_key == "none":
                 raise RuntimeError(
                     "TwitCasting 直播存檔需要登入才能下載。"
-                    "請點「管理登入憑證」同步或匯入 TwitCasting 登入。"
+                    "請在「管理登入憑證」用瀏覽器同步 TwitCasting 登入。"
                 ) from exc
             raise RuntimeError(
                 "抓不到 TwitCasting 影片串流。目前的登入狀態可能已過期、尚未登入 TwitCasting，或該帳號沒有觀看此存檔的權限。"
-                "請點「管理登入憑證」更新登入憑證。"
+                "請在「管理登入憑證」用瀏覽器重新同步登入。"
             ) from exc
         if "http error 403" in lowered or "http error 401" in lowered:
             raise RuntimeError(
-                "TwitCasting 拒絕存取（401/403）。請確認登入憑證有效且該帳號有觀看權限，或點「管理登入憑證」重新同步。"
+                "TwitCasting 拒絕存取（401/403）。請確認登入憑證有效且該帳號有觀看權限，或在「管理登入憑證」重新同步。"
             ) from exc
     if site == SITE_X:
         if "broadcast is no longer available" in lowered:
@@ -534,7 +535,7 @@ def _reraise_download(
             ) from exc
         if "guest token" in lowered or "rate limit" in lowered or "http error 429" in lowered:
             raise RuntimeError(
-                "X 暫時拒絕訪客存取。請稍後再試，或點「管理憑證」同步 X 登入後再下載。"
+                "X 暫時拒絕訪客存取。請稍後再試，或在「管理登入憑證」同步 X 登入後再下載。"
             ) from exc
         if (
             "sign in" in lowered
@@ -549,21 +550,28 @@ def _reraise_download(
             if has_saved:
                 raise RuntimeError(
                     "X 拒絕存取這場直播。已存的 X 登入可能已過期，或這個帳號沒有觀看權限。"
-                    "請點「管理憑證」重新同步 X 登入。"
+                    "請在「管理登入憑證」重新同步 X 登入。"
                 ) from exc
             raise RuntimeError(
-                "X 拒絕存取這場直播。若這是限定觀看，請點「管理憑證」同步 X（Twitter）登入後再試。"
+                "X 拒絕存取這場直播。若這是限定觀看，請在「管理登入憑證」同步 X（Twitter）登入後再試。"
             ) from exc
     if site == SITE_YOUTUBE:
-        if (
-            cookie_invalid
-            or "members-only" in lowered
+        members_or_login = (
+            "members-only" in lowered
             or "join this channel" in lowered
             or "channel's members" in lowered
             or "members on level" in lowered
             or "sign in to confirm" in lowered
             or "private video" in lowered
-            or "cookies are no longer valid" in lowered
+            or "login required" in lowered
+            or "please sign in" in lowered
+        )
+        if members_or_login or (
+            cookie_invalid
+            and (
+                "cookies are no longer valid" in lowered
+                or "sign in" in lowered
+            )
         ):
             login_key = match_login(login)
             has_saved = False
@@ -574,13 +582,13 @@ def _reraise_download(
             if login_key == "none" or (login_key == "saved" and not has_saved):
                 raise RuntimeError(
                     "這是 YouTube 會員限定或需要登入的影片。"
-                    "請點「管理登入憑證」同步已加入該頻道會員的瀏覽器 YouTube 登入狀態。"
+                    "請在「管理登入憑證」用瀏覽器同步已加入該頻道會員的 YouTube 登入。"
                 ) from exc
             raise RuntimeError(
                 "無法存取這部 YouTube 會員限定／需登入影片。\n"
                 "可能原因：已存的 YouTube 憑證已被瀏覽器自動輪換失效（或是舊版擴充同步缺少完整 Cookie），"
                 "或該帳號沒有對應的頻道會員等級權限。\n"
-                "請點「管理登入憑證」→ 確認擴充已更新為最新版 → 回到瀏覽器按一次「同步 YouTube」，同步完後立刻按「開始下載」。"
+                "請在「管理登入憑證」依步驟重新同步 YouTube，同步完後立刻按「開始下載」。"
             ) from exc
     raise
 
@@ -603,11 +611,6 @@ class _YdlLogger:
         lowered = (msg or "").lower()
         if "cookies are no longer valid" in lowered and not self.cookie_invalid:
             self.cookie_invalid = True
-            if self.on_progress is not None and self.site == SITE_YOUTUBE:
-                _emit(
-                    self.on_progress,
-                    "提示：已存的 YouTube 憑證已被瀏覽器自動輪換失效；若要下載會員限定影片，請點「管理登入憑證」重新同步一次 YouTube。",
-                )
 
     def error(self, msg: str) -> None:
         return

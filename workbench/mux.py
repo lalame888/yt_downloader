@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import threading
 import unicodedata
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-from workbench.common import JobStopped, _check_stop, _emit, ffmpeg_exe, parse_srt, read_text, render_srt
+from workbench.common import Cue, JobStopped, _check_stop, _emit, ffmpeg_exe, parse_srt, read_text, render_srt
 from workbench.config import _GENERATED_SUFFIX, _NO_WINDOW
 from workbench.ffmpeg_run import _probe_duration, _run_ffmpeg_progress
+from workbench.runtime import runtime_dir
 
 
 _VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi"}
@@ -213,6 +217,274 @@ def mux_output_stem(media: Path, subtitle: Path | str | None = None) -> str:
 
 _SUB_LINE_WIDTH = 52
 _BREAK_AFTER = frozenset("，。、！？；：,.!?;:…～~　 ")
+_PLAY_RES_X = 1920
+_PLAY_RES_Y = 1080
+_SETTINGS_NAME = "settings.json"
+_AUDIO_PREVIEW_SIZE = (1280, 720)
+
+SUBTITLE_FONTS = (
+    ("Microsoft JhengHei", "微軟正黑體"),
+    ("Microsoft YaHei", "微軟雅黑"),
+    ("Yu Gothic UI", "Yu Gothic UI"),
+    ("Meiryo", "Meiryo"),
+    ("MS Gothic", "MS Gothic"),
+    ("DFKai-SB", "標楷體"),
+    ("KaiTi", "楷體"),
+    ("Arial", "Arial"),
+    ("Segoe UI", "Segoe UI"),
+)
+
+SUBTITLE_ALIGNMENTS = (
+    (7, "上左"),
+    (8, "上中"),
+    (9, "上右"),
+    (4, "中左"),
+    (5, "正中"),
+    (6, "中右"),
+    (1, "下左"),
+    (2, "下中"),
+    (3, "下右"),
+)
+
+_ALIGNMENT_LABELS = {code: label for code, label in SUBTITLE_ALIGNMENTS}
+
+
+@dataclass
+class SubtitleStyle:
+    """燒錄字幕的外觀。尺寸以 1920×1080 畫布為準，其他解析度由 libass 等比縮放。"""
+
+    font_name: str = "Microsoft JhengHei"
+    font_size: int = 42
+    bold: bool = True
+    italic: bool = False
+    primary_color: str = "#FFFFFF"
+    outline_color: str = "#000000"
+    outline: float = 3.0
+    shadow: float = 0.0
+    alignment: int = 2
+    offset_x: int = 0
+    offset_y: int = 0
+    pad_left: int = 80
+    pad_right: int = 80
+    pad_v: int = 42
+    wrap_width: int = 52
+    wrap_auto: bool = False
+
+    def clamp(self) -> "SubtitleStyle":
+        fonts = {name for name, _label in SUBTITLE_FONTS}
+        font_name = self.font_name if self.font_name in fonts else "Microsoft JhengHei"
+        alignment = int(self.alignment) if int(self.alignment) in _ALIGNMENT_LABELS else 2
+        return SubtitleStyle(
+            font_name=font_name,
+            font_size=_clamp_int(self.font_size, 16, 96, 42),
+            bold=bool(self.bold),
+            italic=bool(self.italic),
+            primary_color=_normalize_hex(self.primary_color, "#FFFFFF"),
+            outline_color=_normalize_hex(self.outline_color, "#000000"),
+            outline=_clamp_float(self.outline, 0.0, 8.0, 3.0),
+            shadow=_clamp_float(self.shadow, 0.0, 8.0, 0.0),
+            alignment=alignment,
+            offset_x=_clamp_int(self.offset_x, -800, 800, 0),
+            offset_y=_clamp_int(self.offset_y, -500, 500, 0),
+            pad_left=_clamp_int(self.pad_left, 0, 600, 80),
+            pad_right=_clamp_int(self.pad_right, 0, 600, 80),
+            pad_v=_clamp_int(self.pad_v, 0, 400, 42),
+            wrap_width=_clamp_int(self.wrap_width, 12, 120, 52),
+            wrap_auto=bool(self.wrap_auto),
+        )
+
+    def to_dict(self) -> dict:
+        return asdict(self.clamp())
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> "SubtitleStyle":
+        raw = data if isinstance(data, dict) else {}
+        known = {item.name for item in fields(cls)}
+        payload = {key: raw[key] for key in known if key in raw}
+        try:
+            return cls(**payload).clamp()
+        except (TypeError, ValueError):
+            return cls().clamp()
+
+    def summary(self) -> str:
+        style = self.clamp()
+        font_label = dict(SUBTITLE_FONTS).get(style.font_name, style.font_name)
+        align = _ALIGNMENT_LABELS.get(style.alignment, "下中")
+        wrap = wrap_width_for_style(style)
+        wrap_text = f"每行 {wrap}" if wrap == style.wrap_width else f"每行 {wrap}（安全區上限）"
+        return (
+            f"{font_label} {style.font_size} · {align} · "
+            f"左右留白 {style.pad_left}/{style.pad_right} · {wrap_text}"
+        )
+
+
+def _clamp_int(value, low: int, high: int, fallback: int) -> int:
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, number))
+
+
+def _clamp_float(value, low: float, high: float, fallback: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, number))
+
+
+def _normalize_hex(value: str, fallback: str) -> str:
+    raw = str(value or "").strip().lstrip("#")
+    if len(raw) == 3 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6 or any(ch not in "0123456789abcdefABCDEF" for ch in raw):
+        return fallback
+    return f"#{raw.upper()}"
+
+
+def default_subtitle_style() -> SubtitleStyle:
+    return SubtitleStyle().clamp()
+
+
+def settings_path() -> Path:
+    return runtime_dir() / _SETTINGS_NAME
+
+
+def _read_settings() -> dict:
+    path = settings_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_settings(data: dict) -> None:
+    path = settings_path()
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def load_subtitle_style() -> SubtitleStyle:
+    return SubtitleStyle.from_dict(_read_settings().get("subtitle_style"))
+
+
+def save_subtitle_style(style: SubtitleStyle) -> SubtitleStyle:
+    saved = style.clamp()
+    data = _read_settings()
+    data["subtitle_style"] = saved.to_dict()
+    _write_settings(data)
+    return saved
+
+
+def list_subtitle_presets() -> list[dict]:
+    rows = _read_settings().get("subtitle_presets")
+    if not isinstance(rows, list):
+        return []
+    presets: list[dict] = []
+    seen: set[str] = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        presets.append({"name": name, "style": SubtitleStyle.from_dict(item.get("style")).to_dict()})
+    return presets
+
+
+def save_subtitle_preset(name: str, style: SubtitleStyle) -> list[dict]:
+    label = str(name or "").strip()
+    if not label:
+        raise RuntimeError("請替這組字幕設定取一個名字。")
+    if len(label) > 40:
+        raise RuntimeError("組合名稱請不要超過 40 個字。")
+    presets = [item for item in list_subtitle_presets() if item["name"] != label]
+    presets.append({"name": label, "style": style.clamp().to_dict()})
+    data = _read_settings()
+    data["subtitle_presets"] = presets
+    _write_settings(data)
+    return presets
+
+
+def delete_subtitle_preset(name: str) -> list[dict]:
+    label = str(name or "").strip()
+    presets = [item for item in list_subtitle_presets() if item["name"] != label]
+    data = _read_settings()
+    data["subtitle_presets"] = presets
+    _write_settings(data)
+    return presets
+
+
+# libass 實際畫出來的中日文字寬，相對字級的比例。微軟正黑體這類字型會比字級窄。
+_FONT_CJK_SCALE = {
+    "Microsoft JhengHei": 0.76,
+    "Microsoft YaHei": 0.77,
+    "Yu Gothic UI": 0.76,
+    "Meiryo": 0.68,
+    "MS Gothic": 1.0,
+    "DFKai-SB": 1.0,
+    "KaiTi": 1.0,
+    "Arial": 1.0,
+    "Segoe UI": 1.0,
+}
+
+
+def _subtitle_unit_px(style: SubtitleStyle) -> float:
+    """一個寬度單位的估計像素。中日文算 2 單位，寬度依實際燒錄字型估算。"""
+    scale = _FONT_CJK_SCALE.get(style.font_name, 1.0)
+    return max(style.font_size * scale / 2.0, 1.0)
+
+
+def subtitle_safe_box_pixels(
+    style: SubtitleStyle | None,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[float, float, float, float]:
+    """把安全區換算成指定畫面寬高上的像素範圍。"""
+    left, right, top, bottom = subtitle_safe_box(style)
+    width = max(int(frame_width), 1)
+    height = max(int(frame_height), 1)
+    return (
+        left * width / _PLAY_RES_X,
+        right * width / _PLAY_RES_X,
+        top * height / _PLAY_RES_Y,
+        bottom * height / _PLAY_RES_Y,
+    )
+
+
+def subtitle_safe_box(style: SubtitleStyle | None = None) -> tuple[int, int, int, int]:
+    """回傳字幕安全區的左、右、上、下邊界，座標以 1920×1080 為準。"""
+    current = (style or default_subtitle_style()).clamp()
+    left = current.pad_left
+    right = _PLAY_RES_X - current.pad_right
+    top = current.pad_v
+    bottom = _PLAY_RES_Y - current.pad_v
+    if right - left < 80:
+        left, right = 0, _PLAY_RES_X
+    if bottom - top < 40:
+        top, bottom = 0, _PLAY_RES_Y
+    return left, right, top, bottom
+
+
+def wrap_capacity_for_style(style: SubtitleStyle | None = None) -> int:
+    """安全區寬度大約能放下的換行單位，已扣掉外框和一點餘裕。"""
+    current = (style or default_subtitle_style()).clamp()
+    left, right, _top, _bottom = subtitle_safe_box(current)
+    usable = (right - left) - (2 * current.outline) - 8
+    units = int(usable / _subtitle_unit_px(current))
+    return max(2, units)
+
+
+def wrap_width_for_style(style: SubtitleStyle | None = None) -> int:
+    """實際換行寬度：閱讀寬度和安全區容量取比較嚴的那個。"""
+    current = (style or default_subtitle_style()).clamp()
+    return max(2, min(current.wrap_width, wrap_capacity_for_style(current)))
 
 
 def _char_width(ch: str) -> int:
@@ -267,7 +539,7 @@ def wrap_subtitle_text(text: str, max_width: int = _SUB_LINE_WIDTH) -> str:
     return "\n".join(lines)
 
 
-def _prepare_subtitle(source: Path, dest: Path) -> None:
+def _prepare_subtitle(source: Path, dest: Path, style: SubtitleStyle | None = None) -> None:
     text = read_text(source).replace("\r\n", "\n").replace("\r", "\n")
     if "-->" not in text:
         raise RuntimeError("這個檔案不是字幕（找不到時間軸）。請選 .srt。")
@@ -275,8 +547,9 @@ def _prepare_subtitle(source: Path, dest: Path) -> None:
     cues = parse_srt(dest)
     if not cues:
         raise RuntimeError("這個檔案不是字幕（找不到時間軸）。請選 .srt。")
+    max_width = wrap_width_for_style(style)
     for cue in cues:
-        cue.text = wrap_subtitle_text(cue.text)
+        cue.text = wrap_subtitle_text(cue.text, max_width)
     dest.write_text(render_srt(cues, "original"), encoding="utf-8", newline="\n")
 
 
@@ -293,29 +566,102 @@ def _ass_text(text: str) -> str:
     return escaped.replace("\n", r"\N")
 
 
-def _write_ass(srt_path: Path, ass_path: Path) -> None:
+def _hex_to_ass(color: str, alpha: str = "00") -> str:
+    raw = _normalize_hex(color, "#FFFFFF").lstrip("#")
+    red, green, blue = raw[0:2], raw[2:4], raw[4:6]
+    return f"&H{alpha}{blue}{green}{red}"
+
+
+def _ass_font_name(name: str) -> str:
+    cleaned = re.sub(r"[,\\]", "", name or "").strip()
+    return cleaned or "Microsoft JhengHei"
+
+
+def _style_anchor(style: SubtitleStyle) -> tuple[int, int]:
+    current = style.clamp()
+    left, right, top, bottom = subtitle_safe_box(current)
+    column = (current.alignment - 1) % 3
+    row = (current.alignment - 1) // 3
+    if column == 0:
+        x = left
+    elif column == 2:
+        x = right
+    else:
+        x = (left + right) // 2
+    if row == 0:
+        y = bottom
+    elif row == 2:
+        y = top
+    else:
+        y = (top + bottom) // 2
+
+    block_w = wrap_width_for_style(current) * _subtitle_unit_px(current) + (2 * current.outline)
+    if column == 0:
+        min_x, max_x = left, right - block_w
+    elif column == 2:
+        min_x, max_x = left + block_w, right
+    else:
+        half = block_w / 2.0
+        min_x, max_x = left + half, right - half
+    if min_x > max_x:
+        min_x = max_x = float(x)
+    x = int(round(min(max(x + current.offset_x, min_x), max_x)))
+    y = int(round(min(max(y + current.offset_y, top), bottom)))
+    return x, y
+
+
+def _ass_style_line(style: SubtitleStyle) -> str:
+    current = style.clamp()
+    bold = -1 if current.bold else 0
+    italic = -1 if current.italic else 0
+    return (
+        f"Style: Default,{_ass_font_name(current.font_name)},{current.font_size},"
+        f"{_hex_to_ass(current.primary_color)},&H000000FF,{_hex_to_ass(current.outline_color)},&H64000000,"
+        f"{bold},{italic},0,0,100,100,0,0,1,{current.outline:g},{current.shadow:g},"
+        f"{current.alignment},{current.pad_left},{current.pad_right},{current.pad_v},1"
+    )
+
+
+def _write_ass(
+    srt_path: Path,
+    ass_path: Path,
+    style: SubtitleStyle | None = None,
+    *,
+    preview_index: int | None = None,
+) -> None:
+    current = (style or default_subtitle_style()).clamp()
     cues = parse_srt(srt_path)
+    max_width = wrap_width_for_style(current)
+    pos_x, pos_y = _style_anchor(current)
     events = []
-    for cue in cues:
-        body = _ass_text(wrap_subtitle_text(cue.text))
+    selected = cues
+    if preview_index is not None:
+        if not cues:
+            selected = []
+        else:
+            index = max(0, min(int(preview_index), len(cues) - 1))
+            cue = cues[index]
+            selected = [Cue(0.0, 5.0, cue.text)]
+    for cue in selected:
+        body = _ass_text(wrap_subtitle_text(cue.text, max_width))
         if not body:
             continue
+        tagged = f"{{\\an{current.alignment}\\pos({pos_x},{pos_y})}}{body}"
         events.append(
-            f"Dialogue: 0,{_ass_time(cue.start)},{_ass_time(cue.end)},Default,,0,0,0,,{body}"
+            f"Dialogue: 0,{_ass_time(cue.start)},{_ass_time(cue.end)},Default,,0,0,0,,{tagged}"
         )
     content = "\n".join([
         "[Script Info]",
         "ScriptType: v4.00+",
-        "PlayResX: 1920",
-        "PlayResY: 1080",
+        f"PlayResX: {_PLAY_RES_X}",
+        f"PlayResY: {_PLAY_RES_Y}",
         "WrapStyle: 2",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Default,Microsoft JhengHei,42,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
-        "-1,0,0,0,100,100,0,0,1,3,0,2,80,80,42,1",
+        _ass_style_line(current),
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -328,6 +674,154 @@ def _write_ass(srt_path: Path, ass_path: Path) -> None:
 def _ass_filter(path: Path) -> str:
     text = Path(path).resolve().as_posix().replace("'", r"\'").replace(":", r"\:")
     return f"ass='{text}'"
+
+
+def probe_video_size(path: Path) -> tuple[int, int] | None:
+    proc = subprocess.run(
+        [ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=_NO_WINDOW,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    for line in (proc.stderr or "").splitlines():
+        if "Video:" not in line:
+            continue
+        match = re.search(r"(\d{2,5})x(\d{2,5})", line)
+        if match:
+            width, height = int(match.group(1)), int(match.group(2))
+            if width > 0 and height > 0:
+                return width, height
+    return None
+
+
+def load_preview_cues(subtitle: Path, style: SubtitleStyle | None = None) -> list[Cue]:
+    path = Path(subtitle)
+    if not path.is_file():
+        raise RuntimeError(f"找不到字幕檔：{path}")
+    cues = parse_srt(path)
+    if not cues:
+        raise RuntimeError("這個檔案不是字幕（找不到時間軸）。請選 .srt。")
+    max_width = wrap_width_for_style(style)
+    wrapped: list[Cue] = []
+    for cue in cues:
+        wrapped.append(Cue(cue.start, cue.end, wrap_subtitle_text(cue.text, max_width)))
+    return wrapped
+
+
+def cue_char_count(text: str) -> int:
+    return len((text or "").replace("\n", "").replace("\r", "").strip())
+
+
+def default_preview_cue_index(cues: list[Cue]) -> int:
+    """回傳字數最多的句子。字數相同時取比較前面的那一句。"""
+    best = 0
+    best_score = -1
+    for index, cue in enumerate(cues):
+        score = cue_char_count(cue.text)
+        if score > best_score:
+            best = index
+            best_score = score
+    return best
+
+
+def _run_ffmpeg_still(cmd: list[str]) -> None:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=_NO_WINDOW,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip().splitlines()
+        raise RuntimeError(detail[-1] if detail else "無法產生預覽畫面。")
+
+
+def _extract_preview_frame(media: Path, stamp: float, dest: Path) -> tuple[int, int]:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    suffix = media.suffix.lower()
+    if suffix in _AUDIO_EXTS or suffix not in _VIDEO_EXTS:
+        width, height = _AUDIO_PREVIEW_SIZE
+        _run_ffmpeg_still([
+            ffmpeg_exe(), "-y", "-hide_banner",
+            "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:d=1",
+            "-frames:v", "1", str(dest),
+        ])
+        return width, height
+    seek = max(0.0, float(stamp))
+    try:
+        _run_ffmpeg_still([
+            ffmpeg_exe(), "-y", "-hide_banner",
+            "-ss", f"{seek:.3f}", "-i", str(media),
+            "-frames:v", "1", str(dest),
+        ])
+    except RuntimeError:
+        _run_ffmpeg_still([
+            ffmpeg_exe(), "-y", "-hide_banner",
+            "-i", str(media), "-frames:v", "1", str(dest),
+        ])
+    size = probe_video_size(media) or probe_video_size(dest)
+    if size:
+        return size
+    return _AUDIO_PREVIEW_SIZE
+
+
+def render_subtitle_preview(
+    media: Path,
+    subtitle: Path,
+    style: SubtitleStyle,
+    cue_index: int,
+    dest: Path,
+    frame_path: Path | None = None,
+) -> dict:
+    """把指定字幕句燒到單張畫面上，供設定視窗預覽。"""
+    media = Path(media)
+    subtitle = Path(subtitle)
+    dest = Path(dest)
+    if not media.exists():
+        raise RuntimeError(f"找不到影片或聲音檔：{media}")
+    current = style.clamp()
+    cues = load_preview_cues(subtitle, current)
+    index = max(0, min(int(cue_index), len(cues) - 1))
+    cue = cues[index]
+    work = dest.parent
+    work.mkdir(parents=True, exist_ok=True)
+    frame = Path(frame_path) if frame_path else work / "preview_frame.png"
+    stamp = cue.start + max(0.0, (cue.end - cue.start) * 0.35)
+    if frame_path and frame.is_file() and frame.stat().st_size > 0:
+        size = probe_video_size(media) or probe_video_size(frame)
+        width, height = size if size else _AUDIO_PREVIEW_SIZE
+    else:
+        width, height = _extract_preview_frame(media, stamp, frame)
+    srt_path = work / "preview.srt"
+    ass_path = work / "preview.ass"
+    srt_path.write_text(render_srt([Cue(0.0, 5.0, cue.text)], "original"), encoding="utf-8", newline="\n")
+    _write_ass(srt_path, ass_path, current, preview_index=0)
+    dest.unlink(missing_ok=True)
+    _run_ffmpeg_still([
+        ffmpeg_exe(), "-y", "-hide_banner",
+        "-i", str(frame),
+        "-vf", f"{_ass_filter(ass_path)},scale='min(960,iw)':-2",
+        "-frames:v", "1",
+        str(dest),
+    ])
+    if not dest.is_file() or dest.stat().st_size == 0:
+        raise RuntimeError("預覽畫面沒有產出。")
+    return {
+        "index": index,
+        "count": len(cues),
+        "start": cue.start,
+        "end": cue.end,
+        "text": cue.text,
+        "width": width,
+        "height": height,
+        "wrap_width": wrap_width_for_style(current),
+    }
 
 
 BURN_SIZE_CHOICES = (
@@ -400,9 +894,9 @@ def _burn_encoders(size: str, video_bps: int | None) -> tuple[list[list[str]], s
     return encoders, note
 
 
-def _burn_video(media: Path, srt_path: Path, dest: Path, on_progress, stop_event, duration: float | None, log_path: Path, progress_path: Path, size: str = "source") -> None:
+def _burn_video(media: Path, srt_path: Path, dest: Path, on_progress, stop_event, duration: float | None, log_path: Path, progress_path: Path, size: str = "source", style: SubtitleStyle | None = None) -> None:
     ass_path = Path(os.environ.get("TEMP", ".")) / "yt_downloader_burn.ass"
-    _write_ass(srt_path, ass_path)
+    _write_ass(srt_path, ass_path, style)
     vf = _ass_filter(ass_path)
     encoders, note = _burn_encoders(size, _probe_video_bitrate(media))
     _emit(on_progress, note)
@@ -497,6 +991,7 @@ def mux_subtitle(
     stop_event: threading.Event | None = None,
     size: str = "source",
     output_stem: str | None = None,
+    style: SubtitleStyle | None = None,
 ) -> Path:
     media = Path(media)
     subtitle = Path(subtitle)
@@ -520,7 +1015,9 @@ def mux_subtitle(
     log_path = dest.with_name(dest.stem + ".ffmpeg.log")
     progress_path = dest.with_name(dest.stem + ".progress.txt")
     _check_stop(stop_event)
-    _prepare_subtitle(subtitle, srt_path)
+    burn_style = (style or load_subtitle_style()).clamp()
+    _emit(on_progress, f"字幕樣式：{burn_style.summary()}")
+    _prepare_subtitle(subtitle, srt_path, burn_style)
     duration = _probe_duration(media)
     finished = False
     try:
@@ -547,6 +1044,7 @@ def mux_subtitle(
                 _burn_video(
                     media, srt_path, work, on_progress, stop_event, duration, log_path, progress_path,
                     size=match_burn_size(size),
+                    style=burn_style,
                 )
             except JobStopped:
                 raise

@@ -24,7 +24,7 @@ GITHUB_REPO = "lalame888/yt_downloader"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_USER_DATA_KEEP = ("downloads", "auth_store", "py_packages", "cookies.txt", "browser_profile")
+_USER_DATA_KEEP = ("downloads", "auth_store", "py_packages", "cookies.txt", "browser_profile", "settings.json")
 
 
 @dataclass
