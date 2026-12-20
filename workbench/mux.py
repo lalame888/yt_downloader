@@ -622,34 +622,121 @@ def _ass_style_line(style: SubtitleStyle) -> str:
     )
 
 
+def _cues_overlap(left: Cue, right: Cue) -> bool:
+    return left.start < right.end and right.start < left.end
+
+
+def count_subtitle_overlaps(cues: list[Cue]) -> int:
+    """回傳時間軸互相重疊的字幕對數。前後相接不算重疊。"""
+    ordered = sorted(cues, key=lambda cue: (cue.start, cue.end))
+    count = 0
+    for index, cue in enumerate(ordered):
+        for other in ordered[index + 1 :]:
+            if other.start >= cue.end:
+                break
+            if _cues_overlap(cue, other):
+                count += 1
+    return count
+
+
+def _cue_block_height(style: SubtitleStyle, text: str) -> float:
+    current = style.clamp()
+    lines = max(1, len([line for line in (text or "").split("\n") if line.strip()]))
+    return lines * (current.font_size + current.outline + max(current.shadow, 0.0)) + 8
+
+
+def _stack_direction(alignment: int) -> int:
+    """靠上的字幕往下錯開，其餘往上錯開。"""
+    return 1 if ((int(alignment) - 1) // 3) == 2 else -1
+
+
+def _stacked_y(style: SubtitleStyle, cues: list[Cue], cue_index: int, stamp: float, base_y: int) -> int:
+    active = [index for index, cue in enumerate(cues) if cue.start <= stamp < cue.end]
+    if cue_index not in active:
+        return base_y
+    ordered = sorted(active, key=lambda index: (cues[index].start, index))
+    shift = 0.0
+    for earlier in ordered:
+        if earlier == cue_index:
+            break
+        shift += _cue_block_height(style, cues[earlier].text)
+    y = base_y + _stack_direction(style.alignment) * shift
+    return int(round(min(max(y, 8), _PLAY_RES_Y - 8)))
+
+
+def _dialogue_line(style: SubtitleStyle, start: float, end: float, pos_x: int, pos_y: int, body: str) -> str:
+    tagged = f"{{\\an{style.alignment}\\pos({pos_x},{pos_y})}}{body}"
+    return f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{tagged}"
+
+
+def _stacked_dialogues(cues: list[Cue], style: SubtitleStyle) -> list[str]:
+    current = style.clamp()
+    pos_x, pos_y = _style_anchor(current)
+    events: list[str] = []
+    for index, cue in enumerate(cues):
+        body = _ass_text(cue.text)
+        if not body or cue.end <= cue.start:
+            continue
+        points = {cue.start, cue.end}
+        for other in cues:
+            if other is cue:
+                continue
+            if cue.start < other.start < cue.end:
+                points.add(other.start)
+            if cue.start < other.end < cue.end:
+                points.add(other.end)
+        ordered = sorted(points)
+        for start, end in zip(ordered, ordered[1:]):
+            if end - start < 0.01:
+                continue
+            stamp = (start + end) / 2
+            y = _stacked_y(current, cues, index, stamp, pos_y)
+            events.append(_dialogue_line(current, start, end, pos_x, y, body))
+    return events
+
+
+def _preview_dialogues(cues: list[Cue], style: SubtitleStyle, stamp: float) -> list[str]:
+    current = style.clamp()
+    pos_x, pos_y = _style_anchor(current)
+    events: list[str] = []
+    for index, cue in enumerate(cues):
+        if not (cue.start <= stamp < cue.end):
+            continue
+        body = _ass_text(cue.text)
+        if not body:
+            continue
+        y = _stacked_y(current, cues, index, stamp, pos_y)
+        events.append(_dialogue_line(current, 0.0, 5.0, pos_x, y, body))
+    return events
+
+
+def preview_stamp_for_cue(cues: list[Cue], index: int) -> float:
+    cue = cues[index]
+    for other_index, other in enumerate(cues):
+        if other_index == index or not _cues_overlap(cue, other):
+            continue
+        start = max(cue.start, other.start)
+        end = min(cue.end, other.end)
+        if end > start:
+            return start + (end - start) * 0.5
+    return cue.start + max(0.0, (cue.end - cue.start) * 0.35)
+
+
 def _write_ass(
     srt_path: Path,
     ass_path: Path,
     style: SubtitleStyle | None = None,
     *,
-    preview_index: int | None = None,
+    preview_stamp: float | None = None,
 ) -> None:
     current = (style or default_subtitle_style()).clamp()
     cues = parse_srt(srt_path)
     max_width = wrap_width_for_style(current)
-    pos_x, pos_y = _style_anchor(current)
-    events = []
-    selected = cues
-    if preview_index is not None:
-        if not cues:
-            selected = []
-        else:
-            index = max(0, min(int(preview_index), len(cues) - 1))
-            cue = cues[index]
-            selected = [Cue(0.0, 5.0, cue.text)]
-    for cue in selected:
-        body = _ass_text(wrap_subtitle_text(cue.text, max_width))
-        if not body:
-            continue
-        tagged = f"{{\\an{current.alignment}\\pos({pos_x},{pos_y})}}{body}"
-        events.append(
-            f"Dialogue: 0,{_ass_time(cue.start)},{_ass_time(cue.end)},Default,,0,0,0,,{tagged}"
-        )
+    wrapped = [Cue(cue.start, cue.end, wrap_subtitle_text(cue.text, max_width)) for cue in cues]
+    if preview_stamp is None:
+        events = _stacked_dialogues(wrapped, current)
+    else:
+        events = _preview_dialogues(wrapped, current, preview_stamp)
     content = "\n".join([
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -792,7 +879,7 @@ def render_subtitle_preview(
     work = dest.parent
     work.mkdir(parents=True, exist_ok=True)
     frame = Path(frame_path) if frame_path else work / "preview_frame.png"
-    stamp = cue.start + max(0.0, (cue.end - cue.start) * 0.35)
+    stamp = preview_stamp_for_cue(cues, index)
     if frame_path and frame.is_file() and frame.stat().st_size > 0:
         size = probe_video_size(media) or probe_video_size(frame)
         width, height = size if size else _AUDIO_PREVIEW_SIZE
@@ -800,8 +887,12 @@ def render_subtitle_preview(
         width, height = _extract_preview_frame(media, stamp, frame)
     srt_path = work / "preview.srt"
     ass_path = work / "preview.ass"
-    srt_path.write_text(render_srt([Cue(0.0, 5.0, cue.text)], "original"), encoding="utf-8", newline="\n")
-    _write_ass(srt_path, ass_path, current, preview_index=0)
+    srt_path.write_text(render_srt(cues, "original"), encoding="utf-8", newline="\n")
+    _write_ass(srt_path, ass_path, current, preview_stamp=stamp)
+    overlap_here = any(
+        other_index != index and _cues_overlap(cue, other)
+        for other_index, other in enumerate(cues)
+    )
     dest.unlink(missing_ok=True)
     _run_ffmpeg_still([
         ffmpeg_exe(), "-y", "-hide_banner",
@@ -821,6 +912,8 @@ def render_subtitle_preview(
         "width": width,
         "height": height,
         "wrap_width": wrap_width_for_style(current),
+        "overlap_here": overlap_here,
+        "overlap_count": count_subtitle_overlaps(cues),
     }
 
 
@@ -1018,6 +1111,9 @@ def mux_subtitle(
     burn_style = (style or load_subtitle_style()).clamp()
     _emit(on_progress, f"字幕樣式：{burn_style.summary()}")
     _prepare_subtitle(subtitle, srt_path, burn_style)
+    overlap_count = count_subtitle_overlaps(parse_srt(srt_path))
+    if overlap_count:
+        _emit(on_progress, f"這份字幕有 {overlap_count} 處時間重疊，畫面會把同時出現的句子錯開顯示。")
     duration = _probe_duration(media)
     finished = False
     try:

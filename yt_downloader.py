@@ -795,6 +795,7 @@ class SubtitlePreviewDialog:
         self.style = style.clamp()
         self.cues = load_preview_cues(self.subtitle, self.style)
         self.cue_index = default_preview_cue_index(self.cues)
+        self._overlap_here = False
         self._photo = None
         self._src_photo = None
         self._job = 0
@@ -1227,9 +1228,10 @@ class SubtitlePreviewDialog:
             self.cue_label.set("")
             return
         cue = self.cues[self.cue_index]
+        extra = "    時間重疊，已錯開顯示" if getattr(self, "_overlap_here", False) else ""
         self.cue_label.set(
             f"第 {self.cue_index + 1} / {len(self.cues)} 句    {self._cue_time_text(cue.start)}"
-            f"    {cue_char_count(cue.text)} 字"
+            f"    {cue_char_count(cue.text)} 字{extra}"
         )
 
     def _goto_cue(self, index: int, *, immediate: bool = True) -> None:
@@ -1437,10 +1439,14 @@ class SubtitlePreviewDialog:
                 self._preview_path = dest
                 self.cues = load_preview_cues(self.subtitle, style)
                 self.cue_index = info["index"]
+                self._overlap_here = bool(info.get("overlap_here"))
                 self._update_cue_label()
                 self._paint_timeline()
                 self._draw_preview()
-                self.status.set("調整參數後會自動更新預覽。儲存並套用後，下次開啟仍會沿用。")
+                if self._overlap_here:
+                    self.status.set("這句和另一句時間重疊，預覽會把同時出現的句子錯開顯示。")
+                else:
+                    self.status.set("調整參數後會自動更新預覽。儲存並套用後，下次開啟仍會沿用。")
 
             try:
                 self.win.after(0, apply)
