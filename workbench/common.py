@@ -40,6 +40,11 @@ class Cue:
     translated: str = ""
 
 
+def cue_covers(cue: Cue, stamp: float) -> bool:
+    """字幕顯示區間為 [開始, 結束)。前後句剛好相接時，相接那一瞬只算下一句。"""
+    return cue.start <= stamp < cue.end
+
+
 @dataclass
 class EnvReport:
     ok: bool

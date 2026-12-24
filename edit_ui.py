@@ -1,4 +1,4 @@
-"""第四步驟的剪輯視窗：預覽、影軌、右側字幕與字幕設定。"""
+"""第四步驟的剪輯視窗：預覽、影軌、右側字幕與字幕樣式。"""
 
 from __future__ import annotations
 
@@ -10,20 +10,28 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from ui_widgets import (
-    BG,
-    BORDER,
+    ED_BG,
+    ED_BAR,
+    ED_CARD,
+    ED_FIELD,
+    ED_HOVER,
+    ED_LINE,
+    ED_MUTED,
+    ED_RAIL,
+    ED_TAB,
+    ED_TEXT,
     FONT,
-    MUTED,
     PRIMARY,
-    SURFACE,
-    TEXT,
-    Btn,
     Check,
+    DarkBtn,
     Field,
+    ScrollArea,
+    apply_editor_theme,
     center_window,
+    section,
     work_area,
 )
-from workbench.common import Cue, JobStopped, format_ts, is_stopped
+from workbench.common import Cue, JobStopped, cue_covers, format_ts, is_stopped
 from workbench.edit import (
     clip_index_at,
     delete_clip_at,
@@ -32,10 +40,11 @@ from workbench.edit import (
     remove_range_at,
     clean_export_filename,
     edited_media_suffix,
-    edited_subtitle_path,
     export_edited_media,
     resolve_edit_export,
+    resolve_subtitle_save,
     suggest_edited_media_path,
+    suggest_edited_subtitle_path,
     extract_frame,
     format_edit_time,
     is_full_keep,
@@ -55,13 +64,54 @@ from subtitle_style_ui import SubtitleStylePanel
 from workbench.edit_play import PreviewPlayer
 from workbench.mux import load_subtitle_style, match_burn_size, mux_subtitle
 
-_TRACK_BG = "#0F172A"
-_KEEP = "#2563EB"
+_TRACK_BG = "#0B1220"
+_KEEP = "#3B82F6"
 _DROP = "#1E293B"
 _CUE = "#38BDF8"
 _CUE_ON = "#FBBF24"
 _PLAYHEAD = "#F8FAFC"
 _CLIP_ON = "#F59E0B"
+_ED_BG = ED_BG
+_ED_BAR = ED_BAR
+_ED_RAIL = ED_RAIL
+_ED_LINE = ED_LINE
+_ED_TEXT = ED_TEXT
+_ED_MUTED = ED_MUTED
+_ED_TAB = ED_TAB
+_RAIL_W = 92
+_SPLIT_W = 12
+_PREVIEW_MIN = 680
+_SIDE_MIN = 340
+_STYLE_MIN = 360
+_PANEL_DEFAULT = 420
+_SIDE_DEFAULT = _PANEL_DEFAULT
+_STYLE_DEFAULT = _PANEL_DEFAULT
+_CUE_ROW_H = 24
+_OVERLAP_LINE = "#F43F5E"
+_CUE_ON_BG = "#1E3A5F"
+_CUE_LIST_MIN = 160
+_EDIT_SCROLL_MIN = 140
+
+
+def cue_overlap_flags(cues: list[Cue]) -> list[bool]:
+    """標出時間真正交疊的句子。前後剛好相接不算交疊。"""
+    flags = [False] * len(cues)
+    order = sorted(range(len(cues)), key=lambda index: (cues[index].start, cues[index].end, index))
+    active: list[int] = []
+    for index in order:
+        cue = cues[index]
+        active = [other for other in active if cues[other].end > cue.start]
+        for other in active:
+            if cues[other].start < cue.end and cue.start < cues[other].end:
+                flags[other] = True
+                flags[index] = True
+        active.append(index)
+    return flags
+
+
+def _dark_btn(*args, **kwargs):
+    kwargs.setdefault("compact", True)
+    return DarkBtn(*args, **kwargs)
 
 
 def _rgb_photo(rgb, max_w: int, max_h: int, allow_upscale: bool = False) -> tk.PhotoImage:
@@ -116,7 +166,8 @@ class ExportDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title("輸出剪輯")
-        self.win.configure(bg=BG)
+        self.win.configure(bg=_ED_BG)
+        apply_editor_theme(self.win)
         self.win.transient(parent)
         self.win.minsize(640, 400)
         self.win.resizable(False, False)
@@ -124,32 +175,32 @@ class ExportDialog:
         self.win.bind("<Escape>", lambda _e: self._cancel())
         self.win.bind("<Return>", lambda _e: self._confirm())
 
-        wrap = tk.Frame(self.win, bg=BG)
+        wrap = tk.Frame(self.win, bg=_ED_BG)
         wrap.pack(fill="both", expand=True, padx=18, pady=16)
-        tk.Label(wrap, text="輸出剪輯", font=(FONT, 14, "bold"), bg=BG, fg=TEXT, anchor="w").pack(anchor="w")
+        tk.Label(wrap, text="輸出剪輯", font=(FONT, 14, "bold"), bg=_ED_BG, fg=_ED_TEXT, anchor="w").pack(anchor="w")
         tk.Label(
-            wrap, text="原本的影片和字幕不會被改寫。同名檔已存在時，會自動改成檔名(1)、檔名(2)。",
-            font=(FONT, 9), bg=BG, fg=MUTED, anchor="w", justify="left", wraplength=580,
+            wrap, text="選擇輸出位置。原本的影片和字幕不會被改寫。",
+            font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w", justify="left", wraplength=580,
         ).pack(anchor="w", pady=(4, 12))
 
-        tk.Label(wrap, text="輸出資料夾", font=(FONT, 9), bg=BG, fg=MUTED, anchor="w").pack(anchor="w")
-        folder_row = tk.Frame(wrap, bg=BG)
+        tk.Label(wrap, text="輸出資料夾", font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w").pack(anchor="w")
+        folder_row = tk.Frame(wrap, bg=_ED_BG)
         folder_row.pack(fill="x", pady=(4, 10))
-        Field(folder_row, self.folder).pack(side="left", fill="x", expand=True)
-        Btn(folder_row, "瀏覽", command=self._browse, compact=True).pack(side="left", padx=(8, 0))
+        Field(folder_row, self.folder, dark=True).pack(side="left", fill="x", expand=True)
+        _dark_btn(folder_row, "瀏覽", command=self._browse).pack(side="left", padx=(8, 0))
 
-        tk.Label(wrap, text="檔名", font=(FONT, 9), bg=BG, fg=MUTED, anchor="w").pack(anchor="w")
-        Field(wrap, self.filename).pack(fill="x", pady=(4, 8))
+        tk.Label(wrap, text="檔名", font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w").pack(anchor="w")
+        Field(wrap, self.filename, dark=True).pack(fill="x", pady=(4, 8))
         if self.has_cues:
-            Check(wrap, "把字幕壓進影片", self.burn, command=self._on_burn_toggle).pack(anchor="w", pady=(4, 8))
-        tk.Label(wrap, textvariable=self.hint, font=(FONT, 9), bg=BG, fg=TEXT, anchor="w", justify="left", wraplength=580).pack(
+            Check(wrap, "把字幕壓進影片", self.burn, command=self._on_burn_toggle, dark=True).pack(anchor="w", pady=(4, 8))
+        tk.Label(wrap, textvariable=self.hint, font=(FONT, 9), bg=_ED_BG, fg=_ED_TEXT, anchor="w", justify="left", wraplength=580).pack(
             anchor="w"
         )
 
-        buttons = tk.Frame(wrap, bg=BG)
+        buttons = tk.Frame(wrap, bg=_ED_BG)
         buttons.pack(fill="x", pady=(16, 0))
-        Btn(buttons, "取消", command=self._cancel, compact=True).pack(side="right")
-        Btn(buttons, "開始輸出", command=self._confirm, variant="primary", compact=True).pack(side="right", padx=(0, 8))
+        _dark_btn(buttons, "取消", command=self._cancel).pack(side="right")
+        _dark_btn(buttons, "開始輸出", command=self._confirm, variant="primary").pack(side="right", padx=(0, 8))
 
         self.folder.trace_add("write", lambda *_: self._refresh_hint())
         self.filename.trace_add("write", lambda *_: self._refresh_hint())
@@ -229,6 +280,119 @@ class ExportDialog:
         self.win.destroy()
 
 
+def ask_save_subtitle(parent: tk.Misc, source: Path) -> Path | None:
+    """儲存字幕前詢問資料夾和檔名。取消時回傳 None。"""
+    dialog = SaveSubtitleDialog(parent, source)
+    parent.wait_window(dialog.win)
+    return dialog.result
+
+
+class SaveSubtitleDialog:
+    """儲存字幕前選擇資料夾與檔名。"""
+
+    def __init__(self, parent: tk.Misc, source: Path):
+        self.source = Path(source)
+        self.result: Path | None = None
+        suggested = suggest_edited_subtitle_path(self.source)
+        self.folder = tk.StringVar(value=str(suggested.parent))
+        self.filename = tk.StringVar(value=suggested.name)
+        self._auto_name = suggested.name
+        self.hint = tk.StringVar(value="")
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("儲存字幕")
+        self.win.configure(bg=_ED_BG)
+        apply_editor_theme(self.win)
+        self.win.transient(parent)
+        self.win.minsize(640, 320)
+        self.win.resizable(False, False)
+        self.win.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.win.bind("<Escape>", lambda _e: self._cancel())
+        self.win.bind("<Return>", lambda _e: self._confirm())
+
+        wrap = tk.Frame(self.win, bg=_ED_BG)
+        wrap.pack(fill="both", expand=True, padx=18, pady=16)
+        tk.Label(wrap, text="儲存字幕", font=(FONT, 14, "bold"), bg=_ED_BG, fg=_ED_TEXT, anchor="w").pack(anchor="w")
+        tk.Label(
+            wrap, text="選擇存放位置。原本的字幕不會被改寫。",
+            font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w", justify="left", wraplength=580,
+        ).pack(anchor="w", pady=(4, 12))
+
+        tk.Label(wrap, text="存放資料夾", font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w").pack(anchor="w")
+        folder_row = tk.Frame(wrap, bg=_ED_BG)
+        folder_row.pack(fill="x", pady=(4, 10))
+        Field(folder_row, self.folder, dark=True).pack(side="left", fill="x", expand=True)
+        _dark_btn(folder_row, "瀏覽", command=self._browse).pack(side="left", padx=(8, 0))
+
+        tk.Label(wrap, text="檔名", font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w").pack(anchor="w")
+        Field(wrap, self.filename, dark=True).pack(fill="x", pady=(4, 8))
+        tk.Label(wrap, textvariable=self.hint, font=(FONT, 9), bg=_ED_BG, fg=_ED_TEXT, anchor="w", justify="left", wraplength=580).pack(
+            anchor="w"
+        )
+
+        buttons = tk.Frame(wrap, bg=_ED_BG)
+        buttons.pack(fill="x", pady=(16, 0))
+        _dark_btn(buttons, "取消", command=self._cancel).pack(side="right")
+        _dark_btn(buttons, "儲存", command=self._confirm, variant="primary").pack(side="right", padx=(0, 8))
+
+        self.folder.trace_add("write", lambda *_: self._refresh_hint())
+        self.filename.trace_add("write", lambda *_: self._refresh_hint())
+        self._refresh_hint()
+        center_window(self.win, 660, 360)
+        self.win.grab_set()
+        self.win.focus_force()
+
+    def _browse(self) -> None:
+        selected = filedialog.askdirectory(parent=self.win, initialdir=self.folder.get() or str(self.source.parent))
+        if not selected:
+            return
+        folder = Path(selected)
+        keep_custom = self.filename.get().strip() != self._auto_name
+        self.folder.set(str(folder))
+        if not keep_custom:
+            suggested = suggest_edited_subtitle_path(self.source, folder)
+            self._auto_name = suggested.name
+            self.filename.set(suggested.name)
+        else:
+            self._refresh_hint()
+
+    def _refresh_hint(self) -> None:
+        try:
+            dest = resolve_subtitle_save(
+                Path(self.folder.get().strip() or self.source.parent),
+                self.filename.get(),
+                self.source,
+            )
+        except Exception as exc:
+            self.hint.set(str(exc))
+            return
+        lines = [f"字幕會存成：{dest.name}"]
+        try:
+            typed = clean_export_filename(self.filename.get(), ".srt")
+        except Exception:
+            typed = self.filename.get().strip()
+        if dest.name != typed:
+            lines.append("這個檔名已存在，已改用不會重複的名字。")
+        self.hint.set("\n".join(lines))
+
+    def _confirm(self) -> None:
+        folder = Path(self.folder.get().strip())
+        if not str(folder).strip():
+            messagebox.showwarning("提示", "請選存放資料夾。", parent=self.win)
+            return
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            self.result = resolve_subtitle_save(folder, self.filename.get(), self.source)
+        except Exception as exc:
+            messagebox.showwarning("提示", str(exc), parent=self.win)
+            return
+        self.win.destroy()
+
+    def _cancel(self) -> None:
+        self.result = None
+        self.win.destroy()
+
+
 class EditDialog:
     """剪輯軟體式版面：上方預覽，下方影軌，右側選單打開字幕。"""
 
@@ -269,6 +433,11 @@ class EditDialog:
         self._cue_selecting = False
         self._subtitle_open = False
         self._style_open = False
+        self._side_width = _SIDE_DEFAULT
+        self._style_width = _STYLE_DEFAULT
+        self._split_dragging = False
+        self._split_origin = 0
+        self._split_start_w = 0
         self.style_panel: SubtitleStylePanel | None = None
         self._drag_mode = None
         self._drag_origin = 0.0
@@ -277,6 +446,7 @@ class EditDialog:
         self._preview_win = None
         self._preview_canvas = None
         self._preview_photo = None
+        self._preview_play_btn = None
         self._play_job = None
         self._fallback_frame = None
         self._work_frame = Path(tempfile.mkdtemp(prefix="yt_edit_")) / "frame.png"
@@ -285,10 +455,14 @@ class EditDialog:
         self._player_ok = self.player.open()
 
         self.win = tk.Toplevel(parent)
-        self.win.title("剪輯")
+        self.win.title("進階剪輯")
         self.win.minsize(1280, 760)
-        self.win.configure(bg=BG)
+        self.win.configure(bg=_ED_BG)
+        apply_editor_theme(self.win)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.bind("<Configure>", self._on_win_configure, add="+")
+        self.win.bind("<B1-Motion>", self._on_split_drag, add="+")
+        self.win.bind("<ButtonRelease-1>", self._on_split_release, add="+")
 
         self.status = tk.StringVar(value="")
         self.time_text = tk.StringVar(value=format_edit_time(0))
@@ -300,6 +474,8 @@ class EditDialog:
         self.shift_text = tk.StringVar(value="0")
         self._time_editing = False
         self._time_syncing = False
+        self._cue_fields_loading = False
+        self._cue_edit_open = False
 
         self._build_ui()
         self._refresh_keep_label()
@@ -309,22 +485,9 @@ class EditDialog:
         self._update_time_label()
         center_window(self.win, 1480, 860)
         self._enable_window_maximize()
-        self.win.bind("<space>", self._on_space)
-        self.win.bind("<Left>", self._on_left_key)
-        self.win.bind("<Right>", self._on_right_key)
-        self.win.bind("<Shift-Left>", self._on_shift_left_key)
-        self.win.bind("<Shift-Right>", self._on_shift_right_key)
-        self.win.bind("<Control-z>", self._on_undo_key)
-        self.win.bind("<Control-Z>", self._on_undo_key)
-        self.win.bind("<Control-y>", self._on_redo_key)
-        self.win.bind("<Control-Y>", self._on_redo_key)
-        self.win.bind("<Control-Shift-Z>", self._on_redo_key)
-        self.win.bind("<Control-Shift-z>", self._on_redo_key)
-        self.win.bind("<KeyPress-c>", self._on_cut_key)
-        self.win.bind("<KeyPress-C>", self._on_cut_key)
-        self.win.bind("<Delete>", self._on_delete_key)
-        self.win.bind("<Home>", self._on_home_key)
-        self.win.bind("<End>", self._on_end_key)
+        self.cue_text.configure(undo=True, maxundo=-1, autoseparators=True)
+        self._prepare_field_undo(self.win)
+        self._bind_shortcuts()
         if self._player_ok:
             self.status.set("點選影軌上的片段後可刪除或復原。滾輪縮放影軌。")
         else:
@@ -333,67 +496,92 @@ class EditDialog:
         self._tick_preview()
 
     def _build_ui(self) -> None:
-        bottom = tk.Frame(self.win, bg="#F8FAFC", highlightbackground=BORDER, highlightthickness=1)
+        bottom = tk.Frame(self.win, bg=_ED_BAR, highlightbackground=_ED_LINE, highlightthickness=1)
         bottom.pack(fill="x", side="bottom")
-        inner = tk.Frame(bottom, bg="#F8FAFC")
-        inner.pack(fill="x", padx=16, pady=8)
+        inner = tk.Frame(bottom, bg=_ED_BAR)
+        inner.pack(fill="x", padx=16, pady=10)
         tk.Label(
-            inner, textvariable=self.status, font=(FONT, 9), fg=TEXT, bg="#F8FAFC",
+            inner, textvariable=self.status, font=(FONT, 9), fg=_ED_MUTED, bg=_ED_BAR,
             anchor="w", justify="left", wraplength=760,
         ).pack(side="left", fill="x", expand=True)
-        self.stop_btn = Btn(inner, "停止", command=self._stop_export, compact=True, state="disabled")
+        self.stop_btn = _dark_btn(inner, "停止", command=self._stop_export, state="disabled")
         self.stop_btn.pack(side="right", padx=(8, 0))
-        Btn(inner, "關閉", command=self.close, compact=True).pack(side="right", padx=(8, 0))
-        self.export_btn = Btn(inner, "輸出剪輯", command=self._export, variant="primary", compact=True)
+        _dark_btn(inner, "關閉", command=self.close).pack(side="right", padx=(8, 0))
+        self.export_btn = _dark_btn(inner, "輸出剪輯", command=self._export, variant="primary")
         self.export_btn.pack(side="right")
 
-        shell = tk.Frame(self.win, bg=BG)
-        shell.pack(fill="both", expand=True)
+        self.shell = tk.Frame(self.win, bg=_ED_BG)
+        self.shell.pack(fill="both", expand=True)
 
-        self.rail = tk.Frame(shell, bg="#E8EEF8", width=92, highlightbackground=BORDER, highlightthickness=1)
+        self.rail = tk.Frame(self.shell, bg=_ED_RAIL, width=_RAIL_W, highlightbackground=_ED_LINE, highlightthickness=1)
         self.rail.pack(side="right", fill="y")
         self.rail.pack_propagate(False)
-        tk.Label(self.rail, text="選單", font=(FONT, 8), bg="#E8EEF8", fg=MUTED).pack(pady=(12, 8))
+        tk.Label(self.rail, text="工具", font=(FONT, 8), bg=_ED_RAIL, fg=_ED_MUTED).pack(pady=(16, 10))
         self.subtitle_tab = tk.Label(
-            self.rail, text="字幕", font=(FONT, 10, "bold"), bg=SURFACE, fg=TEXT,
-            padx=6, pady=14, cursor="hand2",
+            self.rail, text="字幕", font=(FONT, 10, "bold"), bg=_ED_TAB, fg=_ED_TEXT,
+            padx=6, pady=16, cursor="hand2",
         )
-        self.subtitle_tab.pack(fill="x", padx=8)
+        self.subtitle_tab.pack(fill="x", padx=10)
         self.subtitle_tab.bind("<Button-1>", lambda _e: self._toggle_subtitle_panel())
+        self.subtitle_tab.bind("<Enter>", lambda _e: self._hover_rail(self.subtitle_tab, True))
+        self.subtitle_tab.bind("<Leave>", lambda _e: self._hover_rail(self.subtitle_tab, False))
         self.style_tab = tk.Label(
-            self.rail, text="字幕設定", font=(FONT, 10, "bold"), bg=SURFACE, fg=TEXT,
-            padx=4, pady=14, cursor="hand2", wraplength=76, justify="center",
+            self.rail, text="字幕樣式", font=(FONT, 10, "bold"), bg=_ED_TAB, fg=_ED_TEXT,
+            padx=4, pady=16, cursor="hand2", wraplength=72, justify="center",
         )
-        self.style_tab.pack(fill="x", padx=8, pady=(8, 0))
+        self.style_tab.pack(fill="x", padx=10, pady=(8, 0))
         self.style_tab.bind("<Button-1>", lambda _e: self._toggle_style_panel())
+        self.style_tab.bind("<Enter>", lambda _e: self._hover_rail(self.style_tab, True))
+        self.style_tab.bind("<Leave>", lambda _e: self._hover_rail(self.style_tab, False))
 
-        self.side = tk.Frame(shell, bg=BG, width=340)
+        self.splitter = tk.Frame(self.shell, bg="#1A2330", width=_SPLIT_W, cursor="sb_h_double_arrow")
+        self.splitter.pack_propagate(False)
+        self.splitter.bind("<ButtonPress-1>", self._on_split_press)
+        self.splitter.bind("<B1-Motion>", self._on_split_drag)
+        self.splitter.bind("<ButtonRelease-1>", self._on_split_release)
+        self.splitter.bind("<Enter>", lambda _e: self._paint_splitter(True))
+        self.splitter.bind("<Leave>", lambda _e: self._paint_splitter(False))
+        grip = tk.Frame(self.splitter, bg="#64748B", width=4, cursor="sb_h_double_arrow")
+        grip.place(relx=0.5, rely=0.5, anchor="center", relheight=0.22)
+        grip.bind("<ButtonPress-1>", self._on_split_press)
+        grip.bind("<B1-Motion>", self._on_split_drag)
+        grip.bind("<ButtonRelease-1>", self._on_split_release)
+        grip.bind("<Enter>", lambda _e: self._paint_splitter(True))
+        grip.bind("<Leave>", lambda _e: self._paint_splitter(False))
+        self._split_grip = grip
+
+        self.side = tk.Frame(self.shell, bg=_ED_BG, width=self._side_width)
+        self.side.pack_propagate(False)
         self._build_subtitle_panel(self.side)
-        self.style_side = tk.Frame(shell, bg=BG, width=420)
+        self.style_side = tk.Frame(self.shell, bg=_ED_BG, width=self._style_width)
         self.style_side.pack_propagate(False)
         self.style_panel = SubtitleStylePanel(
             self.style_side, self, self._burn_style(), self._on_style_saved,
         )
 
-        main = tk.Frame(shell, bg=BG)
-        main.pack(side="left", fill="both", expand=True, padx=(12, 8), pady=(10, 8))
+        main = tk.Frame(self.shell, bg=_ED_BG)
+        main.pack(side="left", fill="both", expand=True, padx=(12, 10), pady=(12, 10))
 
-        self.preview_box = tk.Frame(main, bg="#111827", highlightbackground=BORDER, highlightthickness=1)
+        self.preview_box = tk.Frame(main, bg="#070B12", highlightbackground=_ED_LINE, highlightthickness=1)
         self.preview_box.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(self.preview_box, bg="#111827", highlightthickness=0, bd=0)
+        self.canvas = tk.Canvas(self.preview_box, bg="#070B12", highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _e: self._draw_preview())
 
-        transport = tk.Frame(main, bg=BG)
-        transport.pack(fill="x", pady=(8, 0))
-        self.play_btn = Btn(transport, "播放", command=self._toggle_play, compact=True, tooltip="空白鍵")
+        transport = tk.Frame(main, bg=ED_CARD, highlightbackground=_ED_LINE, highlightthickness=1)
+        transport.pack(fill="x", pady=(10, 0))
+        transport_inner = tk.Frame(transport, bg=ED_CARD)
+        transport_inner.pack(fill="x", padx=10, pady=8)
+        self.play_btn = _dark_btn(
+            transport_inner, "播放", command=self._toggle_play, variant="primary", tooltip="空白鍵",
+        )
         self.play_btn.pack(side="left")
-        Btn(transport, "－5 秒", command=lambda: self._nudge(-5), compact=True).pack(side="left", padx=(6, 0))
-        Btn(transport, "－1 秒", command=lambda: self._nudge(-1), compact=True).pack(side="left", padx=(6, 0))
-        Btn(transport, "＋1 秒", command=lambda: self._nudge(1), compact=True).pack(side="left", padx=(6, 0))
-        Btn(transport, "＋5 秒", command=lambda: self._nudge(5), compact=True).pack(side="left", padx=(6, 0))
-        self.time_field = Field(transport, self.time_text, font=("Consolas", 10))
-        self.time_field.pack(side="left", padx=(12, 6))
+        _dark_btn(transport_inner, "－5 秒", command=lambda: self._nudge(-5)).pack(side="left", padx=(8, 0))
+        _dark_btn(transport_inner, "＋10 秒", command=lambda: self._nudge(10)).pack(side="left", padx=(6, 0))
+        _dark_btn(transport_inner, "上一句", command=lambda: self._shift_cue(-1)).pack(side="left", padx=(10, 0))
+        _dark_btn(transport_inner, "下一句", command=lambda: self._shift_cue(1)).pack(side="left", padx=(6, 0))
+        self.time_field = Field(transport_inner, self.time_text, font=("Consolas", 10), dark=True)
+        self.time_field.pack(side="left", padx=(14, 6))
         self.time_field.entry.configure(width=12, justify="center")
         self.time_field.entry.bind("<FocusIn>", self._on_time_focus_in, add="+")
         self.time_field.entry.bind("<FocusOut>", self._on_time_focus_out, add="+")
@@ -401,28 +589,29 @@ class EditDialog:
         self.time_field.entry.bind("<Return>", self._on_time_typed)
         self.time_field.entry.bind("<Up>", self._on_time_arrow)
         self.time_field.entry.bind("<Down>", self._on_time_arrow)
-        tk.Label(transport, textvariable=self.duration_text, font=(FONT, 10), bg=BG, fg=TEXT, anchor="w").pack(
-            side="left"
-        )
-        Btn(transport, "另開視窗", command=self._open_preview_window, compact=True).pack(side="right")
+        tk.Label(
+            transport_inner, textvariable=self.duration_text, font=(FONT, 10), bg=ED_CARD, fg=_ED_TEXT, anchor="w",
+        ).pack(side="left")
+        _dark_btn(transport_inner, "另開視窗", command=self._open_preview_window).pack(side="right")
 
-        tools = tk.Frame(main, bg=BG)
+        tools = tk.Frame(main, bg=ED_CARD, highlightbackground=_ED_LINE, highlightthickness=1)
         tools.pack(fill="x", pady=(8, 0))
-        cut_row = tk.Frame(tools, bg=BG)
-        cut_row.pack(fill="x")
-        Btn(cut_row, "切一刀", command=self._split_at_playhead, compact=True, tooltip="C").pack(side="left")
-        self.clip_btn = Btn(cut_row, "刪除這一段", command=self._clip_action, compact=True, tooltip="Delete")
+        cut_row = tk.Frame(tools, bg=ED_CARD)
+        cut_row.pack(fill="x", padx=10, pady=8)
+        _dark_btn(cut_row, "切一刀", command=self._split_at_playhead, tooltip="C").pack(side="left")
+        self.clip_btn = _dark_btn(cut_row, "刪除這一段", command=self._clip_action, tooltip="Delete")
         self.clip_btn.pack(side="left", padx=(6, 0))
-        Btn(cut_row, "上一動", command=self._undo_last, compact=True, tooltip="Ctrl+Z").pack(side="left", padx=(6, 0))
-        Btn(cut_row, "下一動", command=self._redo_last, compact=True, tooltip="Ctrl+Y").pack(side="left", padx=(6, 0))
-        Btn(cut_row, "重設", command=self._reset_keeps, compact=True).pack(side="left", padx=(6, 0))
+        tk.Frame(cut_row, bg=_ED_LINE, width=1, height=22).pack(side="left", padx=10)
+        _dark_btn(cut_row, "上一動", command=self._undo_last, tooltip="Ctrl+Z").pack(side="left")
+        _dark_btn(cut_row, "下一動", command=self._redo_last, tooltip="Ctrl+Y").pack(side="left", padx=(6, 0))
+        _dark_btn(cut_row, "重設", command=self._reset_keeps).pack(side="left", padx=(6, 0))
 
-        tk.Label(main, textvariable=self.mark_label, font=(FONT, 9), bg=BG, fg=MUTED, anchor="w").pack(
-            fill="x", pady=(6, 0)
+        tk.Label(main, textvariable=self.mark_label, font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w").pack(
+            fill="x", pady=(8, 0)
         )
-        tk.Label(main, textvariable=self.keep_label, font=(FONT, 9), bg=BG, fg=TEXT, anchor="w").pack(fill="x")
+        tk.Label(main, textvariable=self.keep_label, font=(FONT, 9), bg=_ED_BG, fg=_ED_TEXT, anchor="w").pack(fill="x")
 
-        tracks = tk.Frame(main, bg=_TRACK_BG, highlightbackground=BORDER, highlightthickness=1)
+        tracks = tk.Frame(main, bg=_TRACK_BG, highlightbackground=_ED_LINE, highlightthickness=1)
         tracks.pack(fill="x", pady=(8, 0))
         labels = tk.Frame(tracks, bg=_TRACK_BG, width=52)
         labels.pack(side="left", fill="y")
@@ -430,7 +619,7 @@ class EditDialog:
         tk.Label(labels, text="", bg=_TRACK_BG, height=1).pack(fill="x")
         tk.Label(labels, text="影片", font=(FONT, 8), bg=_TRACK_BG, fg="#CBD5E1").pack(fill="x", pady=(18, 10))
         tk.Label(labels, text="字幕", font=(FONT, 8), bg=_TRACK_BG, fg="#CBD5E1").pack(fill="x", pady=(8, 0))
-        self.timeline = tk.Canvas(tracks, height=118, bg=_TRACK_BG, highlightthickness=0, bd=0, cursor="hand2")
+        self.timeline = tk.Canvas(tracks, height=124, bg=_TRACK_BG, highlightthickness=0, bd=0, cursor="hand2")
         self.timeline.pack(side="left", fill="x", expand=True)
         self.timeline.bind("<Configure>", lambda _e: self._paint_timeline())
         self.timeline.bind("<Button-1>", self._on_timeline_press)
@@ -440,83 +629,244 @@ class EditDialog:
         self.timeline.bind("<Shift-MouseWheel>", self._on_timeline_wheel)
 
     def _build_subtitle_panel(self, right: tk.Frame) -> None:
-        wrap = tk.Frame(right, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=(0, 8), pady=(10, 8))
-        tk.Label(wrap, text="字幕", font=(FONT, 14, "bold"), bg=BG, fg=TEXT, anchor="w").pack(anchor="w")
-        hint = "點句子會跳到該時間。改完按套用。輸出時會先問資料夾和檔名，並依保留片段重算時間。"
+        wrap = tk.Frame(right, bg=_ED_BG)
+        wrap.pack(fill="both", expand=True, padx=(12, 10), pady=(12, 10))
+        self._subtitle_wrap = wrap
+        tk.Label(wrap, text="字幕", font=(FONT, 14, "bold"), bg=_ED_BG, fg=_ED_TEXT, anchor="w").pack(anchor="w")
+        hint = "點句子會跳到該時間。改動會立刻顯示。"
         if not self.subtitle:
             hint = "這次沒有選字幕。若要改字幕，請關閉後回到步驟選字幕檔。"
-        tk.Label(wrap, text=hint, font=(FONT, 9), bg=BG, fg=MUTED, anchor="w", justify="left", wraplength=310).pack(
-            anchor="w", pady=(4, 8)
+        self.side_hint = tk.Label(
+            wrap, text=hint, font=(FONT, 9), bg=_ED_BG, fg=_ED_MUTED, anchor="w", justify="left", wraplength=300,
         )
-        list_box = tk.Frame(wrap, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
-        list_box.pack(fill="both", expand=True)
-        scroll = ttk.Scrollbar(list_box)
-        self.cue_list = tk.Listbox(
-            list_box, font=(FONT, 9), bg=SURFACE, fg=TEXT, relief="flat", bd=0,
-            highlightthickness=0, activestyle="none", selectbackground="#DBEAFE",
-            selectforeground=TEXT, yscrollcommand=scroll.set, exportselection=False,
+        self.side_hint.pack(anchor="w", pady=(4, 8))
+
+        list_card = section(wrap, "句子", dark=True)
+        list_box = tk.Frame(list_card, bg=ED_FIELD, highlightbackground=_ED_LINE, highlightthickness=1)
+        list_box.pack(fill="both", expand=True, pady=(8, 0))
+        scroll = ttk.Scrollbar(list_box, style="Editor.Vertical.TScrollbar")
+        self.cue_canvas = tk.Canvas(
+            list_box, bg=ED_FIELD, highlightthickness=0, bd=0, cursor="hand2", height=_CUE_LIST_MIN,
         )
-        scroll.config(command=self.cue_list.yview)
+        scroll.config(command=self.cue_canvas.yview)
+        self.cue_canvas.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
-        self.cue_list.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        self.cue_list.bind("<<ListboxSelect>>", self._on_cue_select)
+        self.cue_canvas.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        self.cue_canvas.bind("<Button-1>", self._on_cue_canvas_click)
+        self.cue_canvas.bind("<MouseWheel>", self._on_cue_canvas_wheel)
+        self.cue_canvas.bind("<Configure>", lambda _e: self._paint_cue_list())
+        list_wrap = list_card.master.master
+        list_wrap.pack_configure(fill="both", expand=True)
+        list_card.master.pack_configure(fill="both", expand=True)
+        list_card.pack_configure(fill="both", expand=True)
+        self._cue_list_wrap = list_wrap
 
-        times = tk.Frame(wrap, bg=BG)
-        times.pack(fill="x", pady=(8, 0))
-        tk.Label(times, text="開始", font=(FONT, 9), bg=BG, fg=MUTED).pack(side="left")
-        Field(times, self.cue_start, font=("Consolas", 10)).pack(side="left", fill="x", expand=True, padx=(6, 8))
-        tk.Label(times, text="結束", font=(FONT, 9), bg=BG, fg=MUTED).pack(side="left")
-        Field(times, self.cue_end, font=("Consolas", 10)).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.edit_scroll = ScrollArea(wrap, bg=_ED_BG, dark=True)
+        self.edit_scroll.pack(fill="x")
+        edit_body = self.edit_scroll.body
 
-        text_box = tk.Frame(wrap, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
+        edit_card = section(edit_body, "編輯字幕", "可改時間和文字，也可用播放位置對齊起迄。", wraplength=300, dark=True)
+        self._cue_hint = getattr(edit_card, "_hint_label", None)
+        start_row = tk.Frame(edit_card, bg=ED_CARD)
+        start_row.pack(fill="x", pady=(8, 0))
+        tk.Label(start_row, text="開始", font=(FONT, 9), bg=ED_CARD, fg=_ED_MUTED, width=4, anchor="w").pack(side="left")
+        self.cue_start_field = Field(start_row, self.cue_start, font=("Consolas", 10), dark=True)
+        self.cue_start_field.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        end_row = tk.Frame(edit_card, bg=ED_CARD)
+        end_row.pack(fill="x", pady=(6, 0))
+        tk.Label(end_row, text="結束", font=(FONT, 9), bg=ED_CARD, fg=_ED_MUTED, width=4, anchor="w").pack(side="left")
+        self.cue_end_field = Field(end_row, self.cue_end, font=("Consolas", 10), dark=True)
+        self.cue_end_field.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        for field in (self.cue_start_field, self.cue_end_field):
+            field.entry.bind("<FocusIn>", self._on_cue_time_focus_in, add="+")
+            field.entry.bind("<ButtonRelease-1>", self._on_cue_time_click, add="+")
+            field.entry.bind("<FocusOut>", self._on_cue_time_blur, add="+")
+            field.entry.bind("<Return>", self._on_cue_time_blur, add="+")
+            field.entry.bind("<Up>", self._on_cue_time_arrow)
+            field.entry.bind("<Down>", self._on_cue_time_arrow)
+
+        text_box = tk.Frame(edit_card, bg=ED_FIELD, highlightbackground=_ED_LINE, highlightthickness=1)
         text_box.pack(fill="x", pady=(8, 0))
         self.cue_text = tk.Text(
-            text_box, height=4, font=(FONT, 10), wrap="word", bg=SURFACE, fg=TEXT,
-            relief="flat", bd=0, padx=8, pady=6, highlightthickness=0,
+            text_box, height=4, font=(FONT, 10), wrap="word", bg=ED_FIELD, fg=_ED_TEXT,
+            insertbackground=_ED_TEXT, relief="flat", bd=0, padx=8, pady=6, highlightthickness=0,
         )
         self.cue_text.pack(fill="x")
+        self.cue_text.bind("<KeyRelease>", self._on_cue_text_changed, add="+")
+        self.cue_text.bind("<<Paste>>", self._on_cue_text_changed, add="+")
+        self.cue_text.bind("<FocusOut>", self._on_cue_text_blur, add="+")
 
-        row = tk.Frame(wrap, bg=BG)
+        row = tk.Frame(edit_card, bg=ED_CARD)
         row.pack(fill="x", pady=(8, 0))
-        Btn(row, "套用這一句", command=self._apply_cue, compact=True).pack(side="left")
-        Btn(row, "用播放位置拆開", command=self._split_cue, compact=True).pack(side="left", padx=(6, 0))
-        row2 = tk.Frame(wrap, bg=BG)
+        _dark_btn(row, "用播放位置拆開", command=self._split_cue).pack(side="left")
+        row2 = tk.Frame(edit_card, bg=ED_CARD)
         row2.pack(fill="x", pady=(6, 0))
-        Btn(row2, "和下一句合併", command=self._merge_cue, compact=True).pack(side="left")
-        Btn(row2, "刪除這一句", command=self._delete_cue, compact=True).pack(side="left", padx=(6, 0))
-        row3 = tk.Frame(wrap, bg=BG)
+        _dark_btn(row2, "和下一句合併", command=self._merge_cue).pack(side="left")
+        _dark_btn(row2, "刪除這一句", command=self._delete_cue, variant="danger").pack(side="left", padx=(6, 0))
+        row3 = tk.Frame(edit_card, bg=ED_CARD)
         row3.pack(fill="x", pady=(6, 0))
-        Btn(row3, "開始＝播放位置", command=lambda: self._stamp_cue("start"), compact=True).pack(side="left")
-        Btn(row3, "結束＝播放位置", command=lambda: self._stamp_cue("end"), compact=True).pack(side="left", padx=(6, 0))
-        shift = tk.Frame(wrap, bg=BG)
-        shift.pack(fill="x", pady=(8, 0))
-        tk.Label(shift, text="整份平移（秒）", font=(FONT, 9), bg=BG, fg=MUTED).pack(side="left")
-        Field(shift, self.shift_text, font=("Consolas", 10)).pack(side="left", fill="x", expand=True, padx=(6, 6))
-        Btn(shift, "平移", command=self._shift_all, compact=True).pack(side="left")
-        Btn(wrap, "儲存字幕", command=self._save_subtitle, compact=True).pack(anchor="w", pady=(8, 0))
+        _dark_btn(row3, "開始＝播放位置", command=lambda: self._stamp_cue("start")).pack(side="left")
+        _dark_btn(row3, "結束＝播放位置", command=lambda: self._stamp_cue("end")).pack(side="left", padx=(6, 0))
+
+        shift_card = section(edit_body, "整份平移", "正值往後、負值往前，單位是秒。", wraplength=300, dark=True)
+        self._shift_hint = getattr(shift_card, "_hint_label", None)
+        shift_row = tk.Frame(shift_card, bg=ED_CARD)
+        shift_row.pack(fill="x", pady=(8, 0))
+        _dark_btn(shift_row, "平移", command=self._shift_all).pack(side="right")
+        Field(shift_row, self.shift_text, font=("Consolas", 10), dark=True).pack(
+            side="left", fill="x", expand=True, padx=(0, 6),
+        )
+        _dark_btn(edit_body, "儲存字幕", command=self._save_subtitle, variant="primary").pack(anchor="w", pady=(4, 0))
+        self.edit_scroll.bind_wheel()
+        wrap.bind("<Configure>", self._on_subtitle_wrap_configure)
+        wrap.after_idle(self._sync_subtitle_edit_height)
         if not self.cues:
-            self.cue_list.insert("end", "尚未載入字幕")
+            self._paint_cue_list()
             self.cue_text.configure(state="disabled")
+
+    def _hover_rail(self, tab: tk.Label, hovering: bool) -> None:
+        active = (tab is self.subtitle_tab and self._subtitle_open) or (tab is self.style_tab and self._style_open)
+        if active:
+            tab.configure(bg=PRIMARY, fg="#FFFFFF")
+            return
+        tab.configure(bg=ED_HOVER if hovering else _ED_TAB, fg=_ED_TEXT)
+
+    def _panel_open(self) -> bool:
+        return self._subtitle_open or self._style_open
+
+    def _active_panel(self) -> tk.Frame | None:
+        if self._style_open:
+            return self.style_side
+        if self._subtitle_open:
+            return self.side
+        return None
+
+    def _active_panel_min(self) -> int:
+        return _STYLE_MIN if self._style_open else _SIDE_MIN
+
+    def _active_panel_width(self) -> int:
+        return self._style_width if self._style_open else self._side_width
+
+    def _paint_splitter(self, hovering: bool) -> None:
+        if self._split_dragging:
+            hovering = True
+        color = "#1E3A5F" if hovering else "#1A2330"
+        grip = "#93C5FD" if hovering else "#64748B"
+        self.splitter.configure(bg=color)
+        self._split_grip.configure(bg=grip)
+
+    def _show_splitter(self) -> None:
+        panel = self._active_panel()
+        if panel is None:
+            self.splitter.pack_forget()
+            return
+        self.side.pack_forget()
+        self.style_side.pack_forget()
+        self.splitter.pack_forget()
+        panel.pack(side="right", fill="y")
+        self.splitter.pack(side="right", fill="y")
+        self._apply_panel_width(self._active_panel_width())
+        self._update_minsize()
+
+    def _hide_splitter(self) -> None:
+        self.splitter.pack_forget()
+        self._update_minsize()
+
+    def _layout_width(self) -> int:
+        try:
+            width = int(self.shell.winfo_width())
+        except (tk.TclError, AttributeError, ValueError):
+            width = 0
+        if width <= 1:
+            width = int(self.win.winfo_width())
+        return max(width, 1)
+
+    def _clamp_panel_width(self, width: int) -> int:
+        max_panel = max(self._active_panel_min(), self._layout_width() - _PREVIEW_MIN - _RAIL_W - _SPLIT_W)
+        return int(max(self._active_panel_min(), min(max_panel, width)))
+
+    def _apply_panel_width(self, width: int) -> None:
+        width = self._clamp_panel_width(width)
+        if self._style_open:
+            self._style_width = width
+            self.style_side.configure(width=width)
+            if self.style_panel is not None:
+                self.style_panel.set_panel_width(width)
+        elif self._subtitle_open:
+            self._side_width = width
+            self.side.configure(width=width)
+            wrap = max(180, width - 48)
+            if hasattr(self, "side_hint"):
+                self.side_hint.configure(wraplength=wrap)
+            for hint in (getattr(self, "_cue_hint", None), getattr(self, "_shift_hint", None)):
+                if hint is not None:
+                    hint.configure(wraplength=wrap)
+            self.win.after_idle(self._sync_subtitle_edit_height)
+
+    def _on_split_press(self, event) -> None:
+        if not self._panel_open():
+            return
+        self._split_dragging = True
+        self._split_origin = event.x_root
+        self._split_start_w = self._active_panel_width()
+        try:
+            self.splitter.grab_set()
+        except tk.TclError:
+            pass
+        self._paint_splitter(True)
+
+    def _on_split_drag(self, event) -> None:
+        if not self._split_dragging:
+            return
+        delta = self._split_origin - event.x_root
+        self._apply_panel_width(self._split_start_w + delta)
+        self._paint_timeline()
+        self._draw_preview()
+
+    def _on_split_release(self, _event=None) -> None:
+        if not self._split_dragging:
+            return
+        self._split_dragging = False
+        try:
+            self.splitter.grab_release()
+        except tk.TclError:
+            pass
+        self._paint_splitter(False)
+
+    def _update_minsize(self) -> None:
+        if self._style_open:
+            width = _PREVIEW_MIN + _STYLE_MIN + _RAIL_W + _SPLIT_W + 28
+        elif self._subtitle_open:
+            width = _PREVIEW_MIN + _SIDE_MIN + _RAIL_W + _SPLIT_W + 28
+        else:
+            width = 1100
+        self.win.minsize(width, 720)
+
+    def _on_win_configure(self, event) -> None:
+        if event.widget is not self.win or not self._panel_open() or self._split_dragging:
+            return
+        self._apply_panel_width(self._active_panel_width())
 
     def _toggle_subtitle_panel(self) -> None:
         if self._style_open:
             self._close_style_panel()
         self._subtitle_open = not self._subtitle_open
         if self._subtitle_open:
-            self.side.pack(side="right", fill="y", before=self.rail)
+            self._show_splitter()
             self.subtitle_tab.configure(bg=PRIMARY, fg="#FFFFFF")
             self._reload_cue_list()
             self._show_cue_fields()
+            self.win.after_idle(self._sync_subtitle_edit_height)
         else:
             self.side.pack_forget()
-            self.subtitle_tab.configure(bg=SURFACE, fg=TEXT)
+            self._hide_splitter()
+            self.subtitle_tab.configure(bg=_ED_TAB, fg=_ED_TEXT)
         self._resize_for_panel()
         self.win.after_idle(self._paint_timeline)
 
     def _toggle_style_panel(self) -> None:
         if not self.cues or self.subtitle is None:
-            messagebox.showwarning("提示", "請先選擇字幕檔，才能設定字幕。", parent=self.win)
+            messagebox.showwarning("提示", "請先選擇字幕檔，才能調整字幕樣式。", parent=self.win)
             return
         if self._style_open:
             self._close_style_panel()
@@ -524,9 +874,9 @@ class EditDialog:
             if self._subtitle_open:
                 self._subtitle_open = False
                 self.side.pack_forget()
-                self.subtitle_tab.configure(bg=SURFACE, fg=TEXT)
+                self.subtitle_tab.configure(bg=_ED_TAB, fg=_ED_TEXT)
             self._style_open = True
-            self.style_side.pack(side="right", fill="y", before=self.rail)
+            self._show_splitter()
             self.style_tab.configure(bg=PRIMARY, fg="#FFFFFF")
             if self.style_panel is not None:
                 self.style_panel.show_preview_tools()
@@ -539,7 +889,8 @@ class EditDialog:
             return
         self._style_open = False
         self.style_side.pack_forget()
-        self.style_tab.configure(bg=SURFACE, fg=TEXT)
+        self._hide_splitter()
+        self.style_tab.configure(bg=_ED_TAB, fg=_ED_TEXT)
         if self.style_panel is not None:
             self.style_panel.hide_preview_tools()
         self._draw_preview()
@@ -553,12 +904,12 @@ class EditDialog:
         left, top, right, bottom = work_area()
         avail_w = right - left
         if self._style_open:
-            need = 1880
+            need = _PREVIEW_MIN + self._style_width + _RAIL_W + _SPLIT_W + 24
         elif self._subtitle_open:
-            need = 1760
+            need = _PREVIEW_MIN + self._side_width + _RAIL_W + _SPLIT_W + 24
         else:
-            need = 1480
-        need = min(need, max(720, avail_w - 32))
+            need = 1280
+        need = min(max(need, 1280), max(720, avail_w - 32))
         width = self.win.winfo_width()
         height = self.win.winfo_height()
         x = self.win.winfo_x()
@@ -568,6 +919,8 @@ class EditDialog:
         if x + width > right - 8:
             x = max(left + 8, right - 8 - width)
         self.win.geometry(f"{width}x{height}+{x}+{y}")
+        if self._panel_open():
+            self._apply_panel_width(self._active_panel_width())
 
     def _enable_window_maximize(self) -> None:
         self.win.resizable(True, True)
@@ -600,6 +953,7 @@ class EditDialog:
                 pass
         self.player.close()
         self._close_preview_window()
+        self._unbind_shortcuts()
         if self.style_panel is not None:
             self.style_panel.close()
         try:
@@ -638,6 +992,7 @@ class EditDialog:
         self._set_clips(clips, clip_index, drops, drop_index)
         self.cues = cues
         self.cue_index = index if cues else -1
+        self._cue_edit_open = False
         self._refresh_keep_label()
         self._reload_cue_list()
         self._show_cue_fields()
@@ -871,20 +1226,31 @@ class EditDialog:
 
     def _cue_at(self, stamp: float) -> int | None:
         for index, cue in enumerate(self.cues):
-            if cue.start <= stamp <= cue.end:
+            if cue_covers(cue, stamp):
                 return index
         return None
 
     def _nudge(self, delta: float) -> None:
         self._seek(self.playhead + delta)
 
+    def _shift_cue(self, delta: int) -> None:
+        if self.style_panel is not None:
+            self.style_panel._shift_cue(delta)
+            return
+        if not self.cues:
+            return
+        index = self.cue_index if 0 <= self.cue_index < len(self.cues) else 0
+        self._select_cue(index + delta)
+
     def _set_time_field(self, stamp: float) -> None:
         self._time_syncing = True
         self.time_text.set(format_edit_time(stamp))
         self._time_syncing = False
 
-    def _time_part_range(self) -> tuple[int, int, float]:
-        cursor = int(self.time_field.entry.index("insert"))
+    def _time_part_range(self, entry=None) -> tuple[int, int, float]:
+        if entry is None:
+            entry = self.time_field.entry
+        cursor = int(entry.index("insert"))
         if cursor <= 2:
             return 0, 2, 3600.0
         if cursor <= 5:
@@ -893,10 +1259,12 @@ class EditDialog:
             return 6, 8, 1.0
         return 9, 12, 0.001
 
-    def _select_time_part(self) -> None:
-        start, end, _unit = self._time_part_range()
-        self.time_field.entry.selection_range(start, end)
-        self.time_field.entry.icursor(end)
+    def _select_time_part(self, entry=None) -> None:
+        if entry is None:
+            entry = self.time_field.entry
+        start, end, _unit = self._time_part_range(entry)
+        entry.selection_range(start, end)
+        entry.icursor(end)
 
     def _apply_time_field(self) -> bool:
         try:
@@ -941,28 +1309,36 @@ class EditDialog:
         self._select_time_part()
         return "break"
 
-    def _on_left_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_left_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._nudge(-1)
         return "break"
 
-    def _on_right_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_right_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._nudge(1)
         return "break"
 
-    def _on_shift_left_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_shift_left_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._nudge(-5)
         return "break"
 
-    def _on_shift_right_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_shift_right_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
             return None
-        self._nudge(5)
+        if self._text_widget(event.widget):
+            return None
+        self._nudge(10)
         return "break"
 
     def _in_keep(self, stamp: float) -> bool:
@@ -997,53 +1373,242 @@ class EditDialog:
         else:
             self._play()
 
+    def _owns_event(self, event) -> bool:
+        if self._closed or event is None:
+            return False
+        widget = getattr(event, "widget", None)
+        current = widget
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if current is self.win or current is self._preview_win:
+                return True
+            try:
+                current = current.master
+            except (tk.TclError, AttributeError):
+                return False
+        return False
+
+    def _text_widget(self, widget) -> bool:
+        return isinstance(widget, (tk.Entry, tk.Text, ttk.Entry, ttk.Combobox))
+
     def _typing(self) -> bool:
-        widget = self.win.focus_get()
-        return isinstance(widget, (tk.Entry, tk.Text))
+        try:
+            widget = self.win.focus_get()
+        except tk.TclError:
+            return False
+        return self._text_widget(widget)
+
+    def _bind_shortcuts(self) -> None:
+        pairs = (
+            ("<space>", self._on_space),
+            ("<Left>", self._on_left_key),
+            ("<Right>", self._on_right_key),
+            ("<Shift-Left>", self._on_shift_left_key),
+            ("<Shift-Right>", self._on_shift_right_key),
+            ("<Control-z>", self._on_undo_key),
+            ("<Control-Z>", self._on_undo_key),
+            ("<Control-y>", self._on_redo_key),
+            ("<Control-Y>", self._on_redo_key),
+            ("<Control-Shift-Z>", self._on_redo_key),
+            ("<Control-Shift-z>", self._on_redo_key),
+            ("<KeyPress-c>", self._on_cut_key),
+            ("<KeyPress-C>", self._on_cut_key),
+            ("<Delete>", self._on_delete_key),
+            ("<Home>", self._on_home_key),
+            ("<End>", self._on_end_key),
+            ("<FocusIn>", self._on_field_focus_in),
+            ("<Button-1>", self._on_editor_click),
+        )
+        self._shortcut_seqs = []
+        for seq, handler in pairs:
+            self.win.bind_all(seq, handler)
+            self._shortcut_seqs.append(seq)
+
+    def _unbind_shortcuts(self) -> None:
+        for seq in getattr(self, "_shortcut_seqs", []):
+            try:
+                self.win.unbind_all(seq)
+            except tk.TclError:
+                pass
+        self._shortcut_seqs = []
+
+    def _prepare_field_undo(self, root: tk.Misc) -> None:
+        for child in root.winfo_children():
+            if isinstance(child, (tk.Entry, ttk.Entry, ttk.Combobox)):
+                self._ensure_entry_undo(child)
+            elif isinstance(child, tk.Text):
+                child.configure(undo=True, maxundo=-1, autoseparators=True)
+            self._prepare_field_undo(child)
+
+    def _ensure_entry_undo(self, entry) -> None:
+        if getattr(entry, "_undo_ready", False):
+            return
+        entry._undo_ready = True
+        entry._undo_stack = [entry.get()]
+        entry._undo_index = 0
+        entry._undo_lock = False
+        entry.bind("<FocusIn>", lambda _e, widget=entry: self._reset_entry_undo(widget), add="+")
+        entry.bind("<KeyRelease>", lambda _e, widget=entry: self._record_entry_undo(widget), add="+")
+
+    def _reset_entry_undo(self, entry) -> None:
+        try:
+            entry._undo_stack = [entry.get()]
+            entry._undo_index = 0
+        except tk.TclError:
+            pass
+
+    def _record_entry_undo(self, entry) -> None:
+        if getattr(entry, "_undo_lock", False):
+            return
+        try:
+            value = entry.get()
+        except tk.TclError:
+            return
+        stack = getattr(entry, "_undo_stack", [value])
+        index = int(getattr(entry, "_undo_index", 0))
+        if stack and stack[index] == value:
+            return
+        entry._undo_stack = stack[: index + 1] + [value]
+        entry._undo_index = index + 1
+
+    def _apply_entry_undo_value(self, entry, value: str) -> None:
+        entry._undo_lock = True
+        try:
+            entry.delete(0, "end")
+            entry.insert(0, value)
+        finally:
+            entry._undo_lock = False
+        if hasattr(self, "time_field") and entry is self.time_field.entry:
+            self._on_time_typed()
+
+    def _undo_entry(self, entry) -> None:
+        self._ensure_entry_undo(entry)
+        if entry._undo_index <= 0:
+            return
+        entry._undo_index -= 1
+        self._apply_entry_undo_value(entry, entry._undo_stack[entry._undo_index])
+
+    def _redo_entry(self, entry) -> None:
+        self._ensure_entry_undo(entry)
+        if entry._undo_index >= len(entry._undo_stack) - 1:
+            return
+        entry._undo_index += 1
+        self._apply_entry_undo_value(entry, entry._undo_stack[entry._undo_index])
+
+    def _on_editor_click(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        try:
+            top = event.widget.winfo_toplevel()
+        except tk.TclError:
+            return None
+        if top is not self.win and top is not self._preview_win:
+            return None
+        if self._text_widget(event.widget):
+            return None
+        try:
+            self.win.focus_set()
+        except tk.TclError:
+            pass
+        return None
+
+    def _on_field_focus_in(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        widget = event.widget
+        if isinstance(widget, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            self._ensure_entry_undo(widget)
+            self._reset_entry_undo(widget)
+        return None
 
     def _on_space(self, event) -> str | None:
-        if self._typing():
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._toggle_play()
         return "break"
 
-    def _on_undo_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_undo_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
             return None
+        widget = event.widget
+        if isinstance(widget, tk.Text):
+            try:
+                widget.edit_undo()
+            except tk.TclError:
+                pass
+            return "break"
+        if isinstance(widget, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            self._undo_entry(widget)
+            return "break"
         self._undo_last()
         return "break"
 
-    def _on_redo_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_redo_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
             return None
+        widget = event.widget
+        if isinstance(widget, tk.Text):
+            try:
+                widget.edit_redo()
+            except tk.TclError:
+                pass
+            return "break"
+        if isinstance(widget, (tk.Entry, ttk.Entry, ttk.Combobox)):
+            self._redo_entry(widget)
+            return "break"
         self._redo_last()
         return "break"
 
-    def _on_cut_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_cut_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._split_at_playhead()
         return "break"
 
-    def _on_delete_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_delete_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._clip_action()
         return "break"
 
-    def _on_home_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_home_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._seek(0)
         return "break"
 
-    def _on_end_key(self, _event=None) -> str | None:
-        if self._typing():
+    def _on_end_key(self, event=None) -> str | None:
+        if not self._owns_event(event):
+            return None
+        if self._text_widget(event.widget):
             return None
         self._seek(self.duration)
         return "break"
 
+    def _finish_time_edit(self) -> None:
+        if not self._time_editing:
+            return
+        self._time_editing = False
+        if not self._apply_time_field():
+            self._set_time_field(self.playhead)
+        try:
+            focused = self.win.focus_get()
+        except tk.TclError:
+            focused = None
+        if focused is self.time_field.entry:
+            self.win.focus_set()
+
     def _play(self) -> None:
+        self._finish_time_edit()
         if not self._in_keep(self.playhead):
             nxt = self._next_keep_start(self.playhead)
             if nxt is None:
@@ -1052,6 +1617,7 @@ class EditDialog:
             self._seek(nxt)
         self._playing = True
         self.play_btn.config(text="暫停")
+        self._sync_preview_play_btn()
         if self._player_ok:
             self.player.seek(self.playhead)
             self.player.play()
@@ -1059,6 +1625,7 @@ class EditDialog:
     def _pause(self) -> None:
         self._playing = False
         self.play_btn.config(text="播放")
+        self._sync_preview_play_btn()
         if self._player_ok:
             self.player.pause()
             self.playhead = min(self.duration, max(0.0, self.player.position()))
@@ -1097,7 +1664,7 @@ class EditDialog:
 
     def _update_time_label(self) -> None:
         self.duration_text.set(f"/ {format_edit_time(self.duration)}")
-        if not self._time_editing:
+        if self._playing or not self._time_editing:
             self._set_time_field(self.playhead)
 
     def _paint_timeline(self) -> None:
@@ -1196,15 +1763,33 @@ class EditDialog:
             self._preview_canvas = None
         win = tk.Toplevel(self.win)
         win.title("預覽")
-        win.configure(bg="#111827")
-        win.minsize(480, 270)
-        canvas = tk.Canvas(win, bg="#111827", highlightthickness=0, bd=0)
+        win.configure(bg=_ED_BG)
+        win.minsize(480, 320)
+        bar = tk.Frame(win, bg=ED_CARD, highlightbackground=_ED_LINE, highlightthickness=1)
+        bar.pack(fill="x", side="bottom")
+        bar_inner = tk.Frame(bar, bg=ED_CARD)
+        bar_inner.pack(fill="x", padx=12, pady=8)
+        self._preview_play_btn = _dark_btn(
+            bar_inner, "播放", command=self._toggle_play, variant="primary", tooltip="空白鍵",
+        )
+        self._preview_play_btn.pack(side="left")
+        tk.Label(
+            bar_inner, textvariable=self.time_text, font=("Consolas", 10), bg=ED_CARD, fg=_ED_TEXT,
+        ).pack(side="left", padx=(12, 4))
+        tk.Label(
+            bar_inner, textvariable=self.duration_text, font=(FONT, 10), bg=ED_CARD, fg=_ED_MUTED,
+        ).pack(side="left")
+        _dark_btn(bar_inner, "關閉", command=self._close_preview_window).pack(side="right")
+        preview_box = tk.Frame(win, bg="#070B12", highlightbackground=_ED_LINE, highlightthickness=1)
+        preview_box.pack(fill="both", expand=True, padx=10, pady=10)
+        canvas = tk.Canvas(preview_box, bg="#070B12", highlightthickness=0, bd=0)
         canvas.pack(fill="both", expand=True)
         canvas.bind("<Configure>", lambda _e: self._draw_preview())
         win.protocol("WM_DELETE_WINDOW", self._close_preview_window)
         self._preview_win = win
         self._preview_canvas = canvas
-        center_window(win, 960, 540)
+        center_window(win, 960, 580)
+        self._sync_preview_play_btn()
         self._draw_preview()
 
     def _close_preview_window(self) -> None:
@@ -1212,12 +1797,23 @@ class EditDialog:
         self._preview_win = None
         self._preview_canvas = None
         self._preview_photo = None
+        self._preview_play_btn = None
         if win is None:
             return
         try:
             win.destroy()
         except tk.TclError:
             pass
+
+    def _sync_preview_play_btn(self) -> None:
+        btn = self._preview_play_btn
+        if btn is None:
+            return
+        try:
+            if btn.winfo_exists():
+                btn.config(text="暫停" if self._playing else "播放")
+        except tk.TclError:
+            self._preview_play_btn = None
 
     def _draw_preview(self) -> None:
         if self._closed:
@@ -1238,6 +1834,7 @@ class EditDialog:
                 self._preview_win = None
                 self._preview_canvas = None
                 self._preview_photo = None
+                self._preview_play_btn = None
 
     def _draw_preview_on(self, canvas: tk.Canvas, frame, allow_upscale: bool):
         canvas_w = max(canvas.winfo_width(), 1)
@@ -1279,7 +1876,7 @@ class EditDialog:
 
     def _current_caption(self) -> str:
         for cue in self.cues:
-            if cue.start <= self.playhead <= cue.end:
+            if cue_covers(cue, self.playhead):
                 return cue.text
         return ""
 
@@ -1311,72 +1908,179 @@ class EditDialog:
             preview = preview[:28] + "…"
         return f"{index + 1:>4}  {format_ts(cue.start)[:8]}  {preview}"
 
-    def _reload_cue_list(self) -> None:
-        if not hasattr(self, "cue_list"):
+    def _on_subtitle_wrap_configure(self, event=None) -> None:
+        if event is not None and event.widget is not getattr(self, "_subtitle_wrap", None):
             return
-        self._cue_selecting = True
+        self._sync_subtitle_edit_height()
+
+    def _sync_subtitle_edit_height(self) -> None:
+        wrap = getattr(self, "_subtitle_wrap", None)
+        scroll = getattr(self, "edit_scroll", None)
+        list_wrap = getattr(self, "_cue_list_wrap", None)
+        if wrap is None or scroll is None or list_wrap is None:
+            return
         try:
-            self.cue_list.delete(0, "end")
-            if not self.cues:
-                self.cue_list.insert("end", "尚未載入字幕")
+            if not wrap.winfo_exists():
                 return
-            for index, cue in enumerate(self.cues):
-                self.cue_list.insert("end", self._cue_line(index, cue))
-            if 0 <= self.cue_index < len(self.cues):
-                self.cue_list.selection_set(self.cue_index)
-                self.cue_list.see(self.cue_index)
-        finally:
-            self._cue_selecting = False
+            wrap.update_idletasks()
+            wrap_h = wrap.winfo_height()
+            if wrap_h <= 1:
+                return
+            hint = getattr(self, "side_hint", None)
+            if hint is not None and hint.winfo_ismapped():
+                head_h = hint.winfo_rooty() - wrap.winfo_rooty() + hint.winfo_height() + 8
+            else:
+                head_h = max(list_wrap.winfo_y(), 64)
+            available = wrap_h - max(head_h, 0) - 4
+            if available <= 1:
+                return
+            edit_need = max(scroll._content_height(), 1)
+            if available >= edit_need + _CUE_LIST_MIN:
+                edit_h = edit_need
+            else:
+                list_keep = max(_CUE_LIST_MIN, int(available * 0.42))
+                list_keep = min(list_keep, max(_CUE_LIST_MIN, available - _EDIT_SCROLL_MIN))
+                edit_h = max(80, available - list_keep)
+            edit_h = min(edit_h, available - 48)
+            if abs(scroll.canvas.winfo_height() - edit_h) > 1:
+                scroll.canvas.configure(height=edit_h)
+            scroll._sync_region()
+        except tk.TclError:
+            return
+
+    def _overlap_flags(self) -> list[bool]:
+        return cue_overlap_flags(self.cues)
+
+    def _paint_cue_list(self) -> None:
+        canvas = getattr(self, "cue_canvas", None)
+        if canvas is None:
+            return
+        try:
+            if not canvas.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 1)
+        if not self.cues:
+            canvas.create_text(10, 12, text="尚未載入字幕", fill=_ED_MUTED, font=(FONT, 9), anchor="w")
+            canvas.configure(scrollregion=(0, 0, width, 28))
+            return
+        flags = self._overlap_flags()
+        height = max(len(self.cues) * _CUE_ROW_H, 1)
+        for index, cue in enumerate(self.cues):
+            top = index * _CUE_ROW_H
+            bottom = top + _CUE_ROW_H
+            if index == self.cue_index:
+                canvas.create_rectangle(0, top, width, bottom, fill=_CUE_ON_BG, outline="")
+            if flags[index]:
+                canvas.create_rectangle(
+                    3, top + 2, width - 4, bottom - 2, outline=_OVERLAP_LINE, width=2,
+                )
+            canvas.create_text(
+                10, top + _CUE_ROW_H / 2, text=self._cue_line(index, cue),
+                fill=_ED_TEXT, font=(FONT, 9), anchor="w",
+            )
+        canvas.configure(scrollregion=(0, 0, width, height))
+
+    def _see_cue(self, index: int) -> None:
+        canvas = getattr(self, "cue_canvas", None)
+        if canvas is None or not self.cues:
+            return
+        total = max(len(self.cues) * _CUE_ROW_H, 1)
+        view_h = max(canvas.winfo_height(), 1)
+        top = index * _CUE_ROW_H
+        bottom = top + _CUE_ROW_H
+        y0 = canvas.canvasy(0)
+        y1 = y0 + view_h
+        if top < y0:
+            canvas.yview_moveto(top / total)
+        elif bottom > y1:
+            canvas.yview_moveto(max(0.0, (bottom - view_h) / total))
+
+    def _on_cue_canvas_click(self, event) -> None:
+        if not self.cues:
+            return
+        index = int(self.cue_canvas.canvasy(event.y) // _CUE_ROW_H)
+        if 0 <= index < len(self.cues):
+            self._select_cue(index)
+
+    def _on_cue_canvas_wheel(self, event) -> str:
+        if self.cues:
+            self.cue_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _reload_cue_list(self) -> None:
+        if not hasattr(self, "cue_canvas"):
+            return
+        self._paint_cue_list()
+        if 0 <= self.cue_index < len(self.cues):
+            self._see_cue(self.cue_index)
 
     def _show_cue_fields(self) -> None:
         if not hasattr(self, "cue_text"):
             return
-        self.cue_text.configure(state="normal")
-        self.cue_text.delete("1.0", "end")
-        if not (0 <= self.cue_index < len(self.cues)):
-            self.cue_start.set("")
-            self.cue_end.set("")
-            if not self.cues:
-                self.cue_text.configure(state="disabled")
-            return
-        cue = self.cues[self.cue_index]
-        self.cue_start.set(format_edit_time(cue.start))
-        self.cue_end.set(format_edit_time(cue.end))
-        self.cue_text.insert("1.0", cue.text)
+        self._cue_fields_loading = True
+        try:
+            self.cue_text.configure(state="normal")
+            self.cue_text.delete("1.0", "end")
+            if not (0 <= self.cue_index < len(self.cues)):
+                self.cue_start.set("")
+                self.cue_end.set("")
+                if not self.cues:
+                    self.cue_text.configure(state="disabled")
+                return
+            cue = self.cues[self.cue_index]
+            self.cue_start.set(format_edit_time(cue.start))
+            self.cue_end.set(format_edit_time(cue.end))
+            self.cue_text.insert("1.0", cue.text)
+            self.cue_text.edit_reset()
+        finally:
+            self._cue_fields_loading = False
 
     def _editing_cue_fields(self) -> bool:
-        focused = self.win.focus_get()
-        if focused is self.cue_text:
+        try:
+            focused = self.win.focus_get()
+        except tk.TclError:
+            return False
+        if focused is getattr(self, "cue_text", None):
             return True
-        return isinstance(focused, tk.Entry) and focused.winfo_toplevel() == self.win
+        start_entry = getattr(getattr(self, "cue_start_field", None), "entry", None)
+        end_entry = getattr(getattr(self, "cue_end_field", None), "entry", None)
+        return focused is start_entry or focused is end_entry
 
-    def _on_cue_select(self, _event=None) -> None:
-        if self._cue_selecting or not self.cues:
+    def _cue_covers(self, index: int, stamp: float) -> bool:
+        if not (0 <= index < len(self.cues)):
+            return False
+        cue = self.cues[index]
+        return cue_covers(cue, stamp)
+
+    def _select_cue(self, index: int) -> None:
+        if not self.cues:
             return
-        picked = self.cue_list.curselection()
-        if not picked:
-            return
-        self.cue_index = int(picked[0])
-        self._show_cue_fields()
+        self._commit_cue_fields()
+        self._cue_edit_open = False
+        self.cue_index = max(0, min(len(self.cues) - 1, int(index)))
+        if self._subtitle_open:
+            self._reload_cue_list()
+            self._show_cue_fields()
         self._seek(self.cues[self.cue_index].start)
 
     def _sync_cue_to_playhead(self) -> None:
         if not self.cues:
             return
+        if self._cue_covers(self.cue_index, self.playhead):
+            return
         for index, cue in enumerate(self.cues):
-            if cue.start <= self.playhead <= cue.end:
+            if cue_covers(cue, self.playhead):
                 if index != self.cue_index:
+                    if self._editing_cue_fields():
+                        return
                     self.cue_index = index
                     if self._subtitle_open:
-                        self._cue_selecting = True
-                        try:
-                            self.cue_list.selection_clear(0, "end")
-                            self.cue_list.selection_set(index)
-                            self.cue_list.see(index)
-                        finally:
-                            self._cue_selecting = False
-                        if not self._editing_cue_fields():
-                            self._show_cue_fields()
+                        self._paint_cue_list()
+                        self._see_cue(index)
+                        self._show_cue_fields()
                     self._paint_timeline()
                 return
 
@@ -1386,29 +2090,148 @@ class EditDialog:
         messagebox.showwarning("提示", "請先選擇字幕檔。", parent=self.win)
         return False
 
-    def _apply_cue(self) -> None:
-        if not self._require_cues():
+    def _ensure_cue_edit_snapshot(self) -> None:
+        if self._cue_edit_open:
             return
+        self._snapshot()
+        self._cue_edit_open = True
+
+    def _restore_cue_times(self) -> None:
+        if not (0 <= self.cue_index < len(self.cues)):
+            return
+        cue = self.cues[self.cue_index]
+        self._cue_fields_loading = True
         try:
-            start = parse_edit_time(self.cue_start.get())
-            end = parse_edit_time(self.cue_end.get())
-            text = self.cue_text.get("1.0", "end")
-            self._snapshot()
-            self.cues = replace_cue(self.cues, self.cue_index, start, end, text)
-        except Exception as exc:
-            if self._undo:
-                self._undo.pop()
-            messagebox.showwarning("提示", str(exc), parent=self.win)
-            return
+            self.cue_start.set(format_edit_time(cue.start))
+            self.cue_end.set(format_edit_time(cue.end))
+        finally:
+            self._cue_fields_loading = False
+
+    def _refresh_cue_preview(self) -> None:
         self._reload_cue_list()
-        self._show_cue_fields()
         self._paint_timeline()
         self._update_caption()
         self.status.set("已更新這一句。儲存或輸出時才會寫入新檔。")
 
+    def _commit_cue_text(self) -> bool:
+        if self._cue_fields_loading or not self.cues or not (0 <= self.cue_index < len(self.cues)):
+            return False
+        if not hasattr(self, "cue_text"):
+            return False
+        text = self.cue_text.get("1.0", "end")
+        body = (text or "").strip()
+        cue = self.cues[self.cue_index]
+        if not body or body == cue.text:
+            return False
+        try:
+            self._ensure_cue_edit_snapshot()
+            self.cues = replace_cue(self.cues, self.cue_index, cue.start, cue.end, body)
+        except Exception:
+            if self._cue_edit_open and self._undo:
+                self._undo.pop()
+                self._cue_edit_open = False
+            return False
+        self._refresh_cue_preview()
+        return True
+
+    def _commit_cue_times(self, restore_invalid: bool = True) -> bool:
+        if self._cue_fields_loading or not self.cues or not (0 <= self.cue_index < len(self.cues)):
+            return False
+        cue = self.cues[self.cue_index]
+        try:
+            start = parse_edit_time(self.cue_start.get())
+            end = parse_edit_time(self.cue_end.get())
+            text = (self.cue_text.get("1.0", "end") or "").strip() or cue.text
+            updated = replace_cue(self.cues, self.cue_index, start, end, text)
+        except Exception:
+            if restore_invalid:
+                self._restore_cue_times()
+            return False
+        same = (
+            abs(updated[self.cue_index].start - cue.start) < 0.0005
+            and abs(updated[self.cue_index].end - cue.end) < 0.0005
+            and updated[self.cue_index].text == cue.text
+        )
+        if same:
+            self._restore_cue_times()
+            return False
+        self._ensure_cue_edit_snapshot()
+        self.cues = updated
+        self._restore_cue_times()
+        self._refresh_cue_preview()
+        return True
+
+    def _commit_cue_fields(self) -> None:
+        self._commit_cue_text()
+        self._commit_cue_times(restore_invalid=True)
+        if hasattr(self, "cue_text") and 0 <= self.cue_index < len(self.cues):
+            body = (self.cue_text.get("1.0", "end") or "").strip()
+            if not body:
+                self._cue_fields_loading = True
+                try:
+                    self.cue_text.delete("1.0", "end")
+                    self.cue_text.insert("1.0", self.cues[self.cue_index].text)
+                    self.cue_text.edit_reset()
+                finally:
+                    self._cue_fields_loading = False
+
+    def _on_cue_text_changed(self, _event=None) -> None:
+        if self._cue_fields_loading:
+            return
+        self.win.after_idle(self._commit_cue_text)
+
+    def _on_cue_text_blur(self, _event=None) -> None:
+        self._commit_cue_fields()
+
+    def _on_cue_time_blur(self, _event=None) -> str | None:
+        self._commit_cue_times(restore_invalid=True)
+        return None
+
+    def _on_cue_time_focus_in(self, event=None) -> None:
+        entry = getattr(event, "widget", None)
+        if entry is None:
+            return
+        self.win.after_idle(lambda widget=entry: self._select_cue_time_part(widget))
+
+    def _on_cue_time_click(self, event=None) -> None:
+        entry = getattr(event, "widget", None)
+        if entry is None:
+            return
+        self.win.after_idle(lambda widget=entry: self._select_cue_time_part(widget))
+
+    def _select_cue_time_part(self, entry) -> None:
+        try:
+            if str(entry.cget("state")) == "disabled":
+                return
+            self._select_time_part(entry)
+        except tk.TclError:
+            pass
+
+    def _on_cue_time_arrow(self, event) -> str:
+        if not self.cues or not (0 <= self.cue_index < len(self.cues)):
+            return "break"
+        entry = event.widget
+        start_entry = getattr(getattr(self, "cue_start_field", None), "entry", None)
+        which_start = entry is start_entry
+        var = self.cue_start if which_start else self.cue_end
+        cue = self.cues[self.cue_index]
+        fallback = cue.start if which_start else cue.end
+        delta = 1 if event.keysym == "Up" else -1
+        _part_start, _part_end, unit = self._time_part_range(entry)
+        try:
+            current = parse_edit_time(var.get())
+        except ValueError:
+            current = fallback
+        var.set(format_edit_time(max(0.0, current + delta * unit)))
+        self._commit_cue_times(restore_invalid=True)
+        self._select_cue_time_part(entry)
+        return "break"
+
     def _split_cue(self) -> None:
         if not self._require_cues():
             return
+        self._commit_cue_fields()
+        self._cue_edit_open = False
         try:
             self._snapshot()
             self.cues = split_cue_at(self.cues, self.cue_index, self.playhead)
@@ -1425,6 +2248,8 @@ class EditDialog:
     def _merge_cue(self) -> None:
         if not self._require_cues():
             return
+        self._commit_cue_fields()
+        self._cue_edit_open = False
         try:
             self._snapshot()
             self.cues = merge_cue_with_next(self.cues, self.cue_index)
@@ -1441,6 +2266,8 @@ class EditDialog:
     def _delete_cue(self) -> None:
         if not self._require_cues():
             return
+        self._commit_cue_fields()
+        self._cue_edit_open = False
         try:
             self._snapshot()
             self.cues = delete_cue(self.cues, self.cue_index)
@@ -1464,10 +2291,13 @@ class EditDialog:
             self.cue_start.set(format_edit_time(self.playhead))
         else:
             self.cue_end.set(format_edit_time(self.playhead))
+        self._commit_cue_times(restore_invalid=True)
 
     def _shift_all(self) -> None:
         if not self._require_cues():
             return
+        self._commit_cue_fields()
+        self._cue_edit_open = False
         try:
             delta = float(self.shift_text.get().strip().replace("，", ".").replace(",", "."))
         except ValueError:
@@ -1488,8 +2318,11 @@ class EditDialog:
     def _save_subtitle(self) -> None:
         if not self._require_cues():
             return
+        self._commit_cue_fields()
         source = self.subtitle or self.media.with_suffix(".srt")
-        dest = edited_subtitle_path(source)
+        dest = ask_save_subtitle(self.win, source)
+        if dest is None:
+            return
         try:
             save_edited_subtitle(dest, self.cues)
         except Exception as exc:
@@ -1521,6 +2354,8 @@ class EditDialog:
     def _export(self) -> None:
         if self._exporting:
             return
+        if self.cues:
+            self._commit_cue_fields()
         source = self.subtitle or self.media.with_suffix(".srt")
         choice = ask_edit_export(self.win, self.media, source if self.cues else None, bool(self.cues))
         if choice is None:

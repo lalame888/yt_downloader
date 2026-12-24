@@ -11,7 +11,7 @@ import unicodedata
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-from workbench.common import Cue, JobStopped, _check_stop, _emit, ffmpeg_exe, parse_srt, read_text, render_srt
+from workbench.common import Cue, JobStopped, _check_stop, _emit, cue_covers, ffmpeg_exe, parse_srt, read_text, render_srt
 from workbench.config import _GENERATED_SUFFIX, _NO_WINDOW
 from workbench.ffmpeg_run import _probe_duration, _run_ffmpeg_progress
 from workbench.runtime import runtime_dir
@@ -640,9 +640,15 @@ def count_subtitle_overlaps(cues: list[Cue]) -> int:
 
 
 def _cue_block_height(style: SubtitleStyle, text: str) -> float:
+    """依字級、行數、外框和陰影估算一句字幕實際佔的高度，再留出錯開空隙。"""
     current = style.clamp()
     lines = max(1, len([line for line in (text or "").split("\n") if line.strip()]))
-    return lines * (current.font_size + current.outline + max(current.shadow, 0.0)) + 8
+    outline = max(current.outline, 0.0)
+    shadow = max(current.shadow, 0.0)
+    line_h = current.font_size + outline * 2 + shadow
+    leading = current.font_size * 0.22
+    gap = max(10.0, current.font_size * 0.32)
+    return lines * line_h + max(0, lines - 1) * leading + gap
 
 
 def _stack_direction(alignment: int) -> int:
@@ -651,16 +657,32 @@ def _stack_direction(alignment: int) -> int:
 
 
 def _stacked_y(style: SubtitleStyle, cues: list[Cue], cue_index: int, stamp: float, base_y: int) -> int:
-    active = [index for index, cue in enumerate(cues) if cue.start <= stamp < cue.end]
+    active = [index for index, cue in enumerate(cues) if cue_covers(cues[index], stamp)]
     if cue_index not in active:
         return base_y
     ordered = sorted(active, key=lambda index: (cues[index].start, index))
+    direction = _stack_direction(style.alignment)
+    positions: dict[int, float] = {}
     shift = 0.0
-    for earlier in ordered:
-        if earlier == cue_index:
-            break
-        shift += _cue_block_height(style, cues[earlier].text)
-    y = base_y + _stack_direction(style.alignment) * shift
+    for index in ordered:
+        positions[index] = base_y + direction * shift
+        shift += _cue_block_height(style, cues[index].text)
+    _left, _right, top, bottom = subtitle_safe_box(style)
+    heights = {index: _cue_block_height(style, cues[index].text) for index in ordered}
+    if direction < 0:
+        stack_top = min(positions[index] - heights[index] for index in ordered)
+        stack_bottom = max(positions[index] for index in ordered)
+    else:
+        stack_top = min(positions[index] for index in ordered)
+        stack_bottom = max(positions[index] + heights[index] for index in ordered)
+    group_dy = 0.0
+    if stack_bottom - stack_top > bottom - top:
+        group_dy = top - stack_top
+    elif stack_top < top:
+        group_dy = top - stack_top
+    elif stack_bottom > bottom:
+        group_dy = bottom - stack_bottom
+    y = positions[cue_index] + group_dy
     return int(round(min(max(y, 8), _PLAY_RES_Y - 8)))
 
 
@@ -700,7 +722,7 @@ def _preview_dialogues(cues: list[Cue], style: SubtitleStyle, stamp: float) -> l
     pos_x, pos_y = _style_anchor(current)
     events: list[str] = []
     for index, cue in enumerate(cues):
-        if not (cue.start <= stamp < cue.end):
+        if not cue_covers(cue, stamp):
             continue
         body = _ass_text(cue.text)
         if not body:

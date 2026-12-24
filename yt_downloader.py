@@ -1298,7 +1298,7 @@ class App:
         )
         for line in (
             "3. 等 AI 交出雙語字幕後，把檔案存下來。若它拆成多個檔，再回到這裡合併。",
-            "4. 存好或合併後的字幕，再到第四步剪輯，按「輸出全片」把字幕壓進影片。需要剪片段時再開剪輯視窗。",
+            "4. 存好或合併後的字幕，再到第四步剪輯輸出，按「輸出全片」把字幕壓進影片。需要剪片段時再開剪輯視窗。",
         ):
             tk.Label(
                 guide, text=line, font=(FONT, 9), bg=SURFACE, fg=TEXT,
@@ -1387,7 +1387,7 @@ class App:
     def _build_edit(self, page, form, scroll):
         tk.Label(
             form,
-            text="這個步驟會把所選字幕完整燒進畫面，產出一支看得到字幕的 MP4。若是聲音檔，會做成黑底影片。需要剪片段或改字幕時，再開剪輯視窗。",
+            text="這個步驟會把所選字幕完整燒進畫面，產出一支看得到字幕的 MP4。若是聲音檔，會做成黑底影片。需要剪片段或改字幕時，再開進階剪輯視窗。",
             font=(FONT, 10), bg=BG, fg="#4B5563", anchor="w", justify="left", wraplength=860,
         ).pack(anchor="w", pady=(0, 8))
         media = section(form, "影片或聲音")
@@ -1415,10 +1415,10 @@ class App:
         tk.Label(name_row, text=".mp4", font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT).pack(side="left")
 
         hint = section(
-            form, "剪輯視窗",
-            "打開後上方是預覽，下方是影軌。右側選單有「字幕」和「字幕設定」，一次只打開其中一項。字幕可改句子、拆句、合併、平移時間；字幕設定會在同一視窗右側調整字體、位置、留白與換行，左邊預覽立刻更新。輸出剪輯時會先問資料夾和檔名，預設是「檔名-剪輯」；若已有同名檔，會改成檔名(1)、檔名(2)。有字幕時可勾選是否把字幕壓進影片，預設會壓進去。",
+            form, "進階剪輯",
+            "打開後可剪片段、修改字幕，並調整字幕樣式。",
         )
-        Btn(hint, "開啟剪輯視窗", command=self._open_edit_dialog, compact=True).pack(anchor="w", pady=(8, 0))
+        Btn(hint, "進階剪輯視窗", command=self._open_edit_dialog, compact=True).pack(anchor="w", pady=(8, 0))
 
         self.edit_status, self.edit_log = self._log_box(form)
         self.edit_start, self.edit_stop_btn, _pause = self._actions(
@@ -1551,7 +1551,7 @@ class App:
             messagebox.showwarning("提示", str(exc))
             return
         self.edit_last = media.parent
-        self.edit_status.set("剪輯視窗已開啟。")
+        self.edit_status.set("進階剪輯視窗已開啟。")
         self.edit_log.insert("end", f"已開啟剪輯：{media.name}\n")
         self.edit_log.see("end")
 

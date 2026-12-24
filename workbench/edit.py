@@ -441,6 +441,22 @@ def edited_subtitle_path(subtitle: Path) -> Path:
     return _spare_name(subtitle.with_name(f"{subtitle.stem}-剪輯.srt"))
 
 
+def suggest_edited_subtitle_path(subtitle: Path, folder: Path | None = None) -> Path:
+    """預設字幕儲存路徑。同名檔已存在時改成 檔名(1)、檔名(2)。"""
+    subtitle = Path(subtitle)
+    folder = Path(folder) if folder else subtitle.parent
+    return next_available_path(folder / f"{subtitle.stem}-剪輯.srt")
+
+
+def resolve_subtitle_save(folder: Path, filename: str, source: Path | None = None) -> Path:
+    """依使用者選的資料夾和檔名，決定不會覆蓋原字幕的儲存路徑。"""
+    folder = Path(folder)
+    dest = next_available_path(folder / clean_export_filename(filename, ".srt"))
+    if source is not None and dest.resolve() == Path(source).resolve():
+        dest = next_available_path(folder / f"{Path(source).stem}-剪輯.srt")
+    return dest
+
+
 def resolve_edit_export(
     media: Path,
     folder: Path,

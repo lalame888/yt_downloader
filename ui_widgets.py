@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk
 
 FONT = "Microsoft JhengHei UI"
@@ -16,11 +17,22 @@ TEXT = "#111827"
 MUTED = "#6B7280"
 FIELD_BORDER = "#D0D5DD"
 
+ED_BG = "#10151C"
+ED_BAR = "#171E27"
+ED_RAIL = "#0C1016"
+ED_CARD = "#1B2430"
+ED_FIELD = "#121820"
+ED_LINE = "#2A3340"
+ED_TEXT = "#E5E7EB"
+ED_MUTED = "#94A3B8"
+ED_TAB = "#1B2430"
+ED_HOVER = "#243041"
+
 STEPS = (
     ("download", "1", "下載"),
     ("whisper", "2", "轉字幕"),
     ("translate", "3", "翻譯"),
-    ("edit", "4", "剪輯"),
+    ("edit", "4", "剪輯輸出"),
 )
 
 _BTN_SPEC = {
@@ -35,6 +47,21 @@ _BTN_SPEC = {
     "danger": {
         "bg": SURFACE, "fg": "#B91C1C", "hover": "#FEF2F2", "press": "#FEE2E2",
         "disabled_bg": "#F9FAFB", "disabled_fg": "#FCA5A5", "border": "#FECACA",
+    },
+}
+
+_BTN_SPEC_DARK = {
+    "primary": {
+        "bg": "#3B82F6", "fg": "#FFFFFF", "hover": "#2563EB", "press": "#1D4ED8",
+        "disabled_bg": "#1E3A5F", "disabled_fg": "#93C5FD", "border": None,
+    },
+    "secondary": {
+        "bg": "#243041", "fg": ED_TEXT, "hover": "#314156", "press": "#1B2533",
+        "disabled_bg": "#1A2230", "disabled_fg": "#64748B", "border": "#3A4658",
+    },
+    "danger": {
+        "bg": "#243041", "fg": "#FCA5A5", "hover": "#3F1D24", "press": "#4C1D24",
+        "disabled_bg": "#1A2230", "disabled_fg": "#7F1D1D", "border": "#7F1D1D",
     },
 }
 
@@ -73,6 +100,72 @@ def apply_theme(root: tk.Misc) -> None:
         thickness=8,
     )
     style.configure("Vertical.TScrollbar", background=LINE, troughcolor="#F8FAFC", borderwidth=0, arrowsize=12)
+    apply_editor_theme(root)
+
+
+def apply_editor_theme(root: tk.Misc) -> None:
+    style = ttk.Style(root)
+    style.configure(
+        "Editor.TCombobox",
+        padding=(8, 6),
+        relief="flat",
+        borderwidth=0,
+        arrowsize=18,
+        arrowcolor=ED_TEXT,
+        fieldbackground=ED_FIELD,
+        background=ED_FIELD,
+        foreground=ED_TEXT,
+        bordercolor=ED_FIELD,
+        lightcolor=ED_FIELD,
+        darkcolor=ED_FIELD,
+        troughcolor=ED_FIELD,
+        insertcolor=ED_TEXT,
+    )
+    style.map(
+        "Editor.TCombobox",
+        fieldbackground=[("readonly", ED_FIELD), ("!disabled", ED_FIELD), ("disabled", ED_CARD)],
+        foreground=[("readonly", ED_TEXT), ("!disabled", ED_TEXT), ("disabled", ED_MUTED)],
+        selectbackground=[("readonly", ED_FIELD), ("!disabled", ED_FIELD)],
+        selectforeground=[("readonly", ED_TEXT), ("!disabled", ED_TEXT)],
+        background=[("readonly", ED_FIELD), ("active", "#243041"), ("pressed", "#1B2533")],
+        bordercolor=[("readonly", ED_FIELD), ("focus", ED_FIELD), ("!focus", ED_FIELD)],
+        lightcolor=[("readonly", ED_FIELD), ("focus", ED_FIELD)],
+        darkcolor=[("readonly", ED_FIELD), ("focus", ED_FIELD)],
+        arrowcolor=[("readonly", ED_TEXT), ("active", "#FFFFFF")],
+    )
+    try:
+        style.layout(
+            "Editor.TCombobox",
+            [
+                (
+                    "Combobox.field",
+                    {
+                        "sticky": "nswe",
+                        "children": [
+                            (
+                                "Combobox.padding",
+                                {
+                                    "expand": "1",
+                                    "sticky": "nswe",
+                                    "children": [("Combobox.textarea", {"sticky": "nswe"})],
+                                },
+                            ),
+                            ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
+                        ],
+                    },
+                )
+            ],
+        )
+    except tk.TclError:
+        pass
+    style.configure(
+        "Editor.Vertical.TScrollbar",
+        background=ED_LINE,
+        troughcolor=ED_BG,
+        borderwidth=0,
+        arrowsize=12,
+        arrowcolor=ED_MUTED,
+    )
 
 
 def work_area() -> tuple[int, int, int, int]:
@@ -107,8 +200,13 @@ def center_window(win: tk.Misc, width: int, height: int) -> None:
 class Btn(tk.Label):
     """可上色的按鈕。Windows 主題會忽略 tk.Button 的背景色，所以用 Label 畫。"""
 
-    def __init__(self, parent, text, command=None, variant="secondary", compact=False, state="normal", tooltip=None):
-        self._spec = _BTN_SPEC[variant]
+    def __init__(
+        self, parent, text, command=None, variant="secondary", compact=False, state="normal",
+        tooltip=None, theme="light",
+    ):
+        self._theme = "dark" if theme == "dark" else "light"
+        specs = _BTN_SPEC_DARK if self._theme == "dark" else _BTN_SPEC
+        self._spec = specs[variant]
         self._command = command
         self._state = "normal"
         self._hover = False
@@ -123,8 +221,8 @@ class Btn(tk.Label):
             parent,
             text=text,
             font=font,
-            padx=10 if compact else 16,
-            pady=5 if compact else 8,
+            padx=12 if compact else 16,
+            pady=6 if compact else 8,
             highlightthickness=0 if self._spec["border"] is None else 1,
             cursor="hand2",
         )
@@ -255,6 +353,193 @@ class Btn(tk.Label):
     config = configure
 
 
+class DarkBtn(tk.Canvas):
+    """剪輯視窗用的圓角按鈕。"""
+
+    def __init__(
+        self, parent, text, command=None, variant="secondary", compact=True, state="normal",
+        tooltip=None,
+    ):
+        self._parent_bg = _widget_bg(parent)
+        super().__init__(parent, highlightthickness=0, bd=0, bg=self._parent_bg, cursor="hand2")
+        self._spec = _BTN_SPEC_DARK[variant]
+        self._command = command
+        self._state = "normal"
+        self._hover = False
+        self._pressed = False
+        self._tooltip = str(tooltip).strip() if tooltip else ""
+        self._tip_win = None
+        self._tip_job = None
+        self._text = str(text)
+        self._compact = bool(compact)
+        weight = "bold" if variant == "primary" else "normal"
+        self._font = (FONT, 9 if compact else 10, weight)
+        self._radius = 8
+        self._painting = False
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self.bind("<Configure>", lambda _e: self._paint())
+        if state != "normal":
+            self._state = str(state)
+        self._resize()
+
+    def set_tooltip(self, text: str | None) -> None:
+        self._tooltip = str(text).strip() if text else ""
+        if not self._tooltip:
+            self._hide_tooltip()
+
+    def _measure(self) -> tuple[int, int]:
+        font = tkfont.Font(font=self._font)
+        pad_x = 12 if self._compact else 16
+        pad_y = 7 if self._compact else 8
+        width = font.measure(self._text) + pad_x * 2
+        height = font.metrics("linespace") + pad_y * 2
+        return max(width, 36), max(height, 28)
+
+    def _resize(self) -> None:
+        width, height = self._measure()
+        super().configure(width=width, height=height)
+        self._paint()
+
+    def _on_enter(self, _event=None):
+        self._hover = True
+        self._paint()
+        self._schedule_tooltip()
+
+    def _on_leave(self, _event=None):
+        self._hover = False
+        self._pressed = False
+        self._paint()
+        self._hide_tooltip()
+
+    def _on_press(self, _event=None):
+        if self._state == "disabled":
+            return
+        self._pressed = True
+        self._paint()
+        self._hide_tooltip()
+
+    def _on_destroy(self, _event=None):
+        self._hide_tooltip()
+
+    def _schedule_tooltip(self) -> None:
+        self._cancel_tooltip_job()
+        if not self._tooltip:
+            return
+        self._tip_job = self.after(400, self._show_tooltip)
+
+    def _cancel_tooltip_job(self) -> None:
+        if self._tip_job is None:
+            return
+        try:
+            self.after_cancel(self._tip_job)
+        except tk.TclError:
+            pass
+        self._tip_job = None
+
+    def _show_tooltip(self) -> None:
+        self._tip_job = None
+        if not self._tooltip or not self._hover:
+            return
+        self._hide_tooltip()
+        tip = tk.Toplevel(self)
+        tip.withdraw()
+        tip.overrideredirect(True)
+        tip.configure(bg="#111827")
+        try:
+            tip.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(
+            tip, text=self._tooltip, font=(FONT, 8), bg="#111827", fg="#F8FAFC",
+            padx=8, pady=4,
+        ).pack()
+        tip.update_idletasks()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 6
+        tip.geometry(f"+{x}+{y}")
+        tip.deiconify()
+        self._tip_win = tip
+
+    def _hide_tooltip(self) -> None:
+        self._cancel_tooltip_job()
+        win = self._tip_win
+        self._tip_win = None
+        if win is None:
+            return
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
+
+    def _on_release(self, event):
+        pressed = self._pressed
+        self._pressed = False
+        self._paint()
+        if not pressed or self._state == "disabled" or self._command is None:
+            return
+        if 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
+            self._command()
+
+    def _paint(self, _event=None):
+        if self._painting or not self.winfo_exists():
+            return
+        self._painting = True
+        try:
+            self._paint_body()
+        finally:
+            self._painting = False
+
+    def _paint_body(self) -> None:
+        spec = self._spec
+        if self._state == "disabled":
+            bg, fg, cursor = spec["disabled_bg"], spec["disabled_fg"], "arrow"
+        elif self._pressed:
+            bg, fg, cursor = spec["press"], spec["fg"], "hand2"
+        elif self._hover:
+            bg, fg, cursor = spec["hover"], spec["fg"], "hand2"
+        else:
+            bg, fg, cursor = spec["bg"], spec["fg"], "hand2"
+        border = spec["border"] or bg
+        super().configure(cursor=cursor, bg=self._parent_bg)
+        self.delete("all")
+        width = max(self.winfo_width(), 1)
+        height = max(self.winfo_height(), 1)
+        self.create_polygon(
+            _round_points(1, 1, width - 2, height - 2, self._radius),
+            fill=bg, outline=border, width=1, smooth=True,
+        )
+        self.create_text(width / 2, height / 2, text=self._text, fill=fg, font=self._font)
+
+    def configure(self, cnf=None, **kw):
+        if cnf is None and not kw:
+            return super().configure()
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        if "command" in kw:
+            self._command = kw.pop("command")
+        if "tooltip" in kw:
+            self.set_tooltip(kw.pop("tooltip"))
+        text = kw.pop("text", None)
+        state = kw.pop("state", None)
+        if kw:
+            super().configure(**kw)
+        if text is not None:
+            self._text = str(text)
+            self._resize()
+        if state is not None:
+            self._state = str(state)
+            self._paint()
+        elif text is None:
+            self._paint()
+        return None
+
+    config = configure
+
+
 def _widget_bg(widget: tk.Misc) -> str:
     try:
         return str(widget.cget("bg"))
@@ -275,10 +560,11 @@ def _round_points(x1: float, y1: float, x2: float, y2: float, radius: float) -> 
 class Check(tk.Frame):
     """自繪勾選框。系統主題的勾選記號是叉叉，所以方塊和勾都自己畫。"""
 
-    def __init__(self, parent, text="", variable=None, command=None, state="normal"):
+    def __init__(self, parent, text="", variable=None, command=None, state="normal", dark=False):
         bg = _widget_bg(parent)
         super().__init__(parent, bg=bg, highlightthickness=0, bd=0)
         self._bg = bg
+        self._dark = bool(dark)
         self._variable = variable if variable is not None else tk.BooleanVar(value=False)
         self._command = command
         self._state = "normal"
@@ -291,7 +577,9 @@ class Check(tk.Frame):
             highlightthickness=0, bd=0,
         )
         self.mark.pack(side="left")
-        self.caption = tk.Label(self, text=text, font=(FONT, 10), bg=bg, fg=TEXT, anchor="w")
+        self.caption = tk.Label(
+            self, text=text, font=(FONT, 10), bg=bg, fg=ED_TEXT if self._dark else TEXT, anchor="w",
+        )
         self.caption.pack(side="left", padx=(max(6, round(8 * scale)), 0))
         for widget in (self, self.mark, self.caption):
             widget.bind("<Enter>", self._on_enter)
@@ -351,6 +639,22 @@ class Check(tk.Frame):
 
     def _colors(self) -> tuple[str, str, str]:
         on = bool(self._variable.get())
+        if self._dark:
+            if self._state == "disabled":
+                if on:
+                    return "#1E3A5F", "#1E3A5F", "#93C5FD"
+                return ED_CARD, ED_LINE, ""
+            if on and self._pressed:
+                return "#1D4ED8", "#1D4ED8", "#FFFFFF"
+            if on and self._hover:
+                return "#2563EB", "#2563EB", "#FFFFFF"
+            if on:
+                return "#3B82F6", "#3B82F6", "#FFFFFF"
+            if self._pressed:
+                return "#1B2533", "#3B82F6", ""
+            if self._hover:
+                return ED_HOVER, "#3B82F6", ""
+            return ED_FIELD, "#3A4658", ""
         if self._state == "disabled":
             if on:
                 return "#93C5FD", "#93C5FD", "#FFFFFF"
@@ -372,7 +676,7 @@ class Check(tk.Frame):
         fill, border, tick = self._colors()
         disabled = self._state == "disabled"
         cursor = "arrow" if disabled else "hand2"
-        fg = "#9CA3AF" if disabled else TEXT
+        fg = "#64748B" if disabled and self._dark else ("#9CA3AF" if disabled else (ED_TEXT if self._dark else TEXT))
         self.configure(bg=self._bg, cursor=cursor)
         self.mark.configure(bg=self._bg, cursor=cursor)
         self.caption.configure(bg=self._bg, fg=fg, cursor=cursor)
@@ -420,21 +724,176 @@ class Check(tk.Frame):
     config = configure
 
 
+class DarkCombo(tk.Frame):
+    """深色下拉選單。外框自己畫，避免系統主題留下淺色邊。"""
+
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, bg=ED_FIELD, highlightbackground=ED_LINE, highlightthickness=1)
+        kwargs.setdefault("style", "Editor.TCombobox")
+        kwargs.setdefault("font", (FONT, 10))
+        self.combo = ttk.Combobox(self, **kwargs)
+        self.combo.pack(fill="both", expand=True, padx=1, pady=1)
+        self.combo.bind("<FocusIn>", lambda _e: self.configure(highlightbackground="#3B82F6"), add="+")
+        self.combo.bind("<FocusOut>", lambda _e: self.configure(highlightbackground=ED_LINE), add="+")
+
+    def configure(self, cnf=None, **kw):
+        if cnf is None and not kw:
+            return super().configure()
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        combo_kw = {}
+        for key in ("values", "state", "textvariable", "height"):
+            if key in kw:
+                combo_kw[key] = kw.pop(key)
+        if combo_kw:
+            self.combo.configure(**combo_kw)
+        if kw:
+            return super().configure(**kw)
+        return None
+
+    config = configure
+
+    def get(self):
+        return self.combo.get()
+
+    def set(self, value):
+        self.combo.set(value)
+
+    def bind(self, sequence=None, func=None, add=None):
+        return self.combo.bind(sequence, func, add)
+
+
+class DarkScale(tk.Canvas):
+    """深色拉桿，軌道和圓形滑塊都自己畫。"""
+
+    def __init__(self, parent, variable, from_=0, to=100, resolution=1, command=None):
+        bg = _widget_bg(parent)
+        super().__init__(parent, height=22, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self._variable = variable
+        self._from = float(from_)
+        self._to = float(to)
+        self._resolution = float(resolution) if float(resolution) else 1.0
+        self._command = command
+        self._hover = False
+        self._dragging = False
+        self._pad = 9
+        self.bind("<Configure>", lambda _e: self._paint())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self._variable.trace_add("write", self._on_var)
+        self._paint()
+
+    def _on_var(self, *_args):
+        if self.winfo_exists():
+            self._paint()
+
+    def _on_enter(self, _event=None):
+        self._hover = True
+        self._paint()
+
+    def _on_leave(self, _event=None):
+        if self._dragging:
+            return
+        self._hover = False
+        self._paint()
+
+    def _value(self) -> float:
+        try:
+            return float(self._variable.get())
+        except (tk.TclError, TypeError, ValueError):
+            return self._from
+
+    def _snap(self, value: float) -> float:
+        low, high = (self._from, self._to) if self._from <= self._to else (self._to, self._from)
+        value = max(low, min(high, value))
+        steps = round((value - self._from) / self._resolution)
+        snapped = self._from + steps * self._resolution
+        return max(low, min(high, snapped))
+
+    def _set_from_x(self, x: float) -> None:
+        width = max(self.winfo_width(), 1)
+        usable = max(width - self._pad * 2, 1)
+        ratio = (x - self._pad) / usable
+        ratio = max(0.0, min(1.0, ratio))
+        value = self._snap(self._from + (self._to - self._from) * ratio)
+        current = self._value()
+        if abs(current - value) < 1e-9:
+            return
+        if isinstance(self._variable, tk.IntVar) or float(self._resolution).is_integer() and self._resolution >= 1:
+            self._variable.set(int(round(value)))
+        else:
+            self._variable.set(value)
+        if self._command is not None:
+            self._command(value)
+
+    def _on_press(self, event):
+        self._dragging = True
+        self._set_from_x(event.x)
+        self._paint()
+
+    def _on_drag(self, event):
+        if not self._dragging:
+            return
+        self._set_from_x(event.x)
+
+    def _on_release(self, _event=None):
+        self._dragging = False
+        self._hover = False
+        self._paint()
+
+    def _paint(self) -> None:
+        if not self.winfo_exists():
+            return
+        self.delete("all")
+        width = max(self.winfo_width(), 1)
+        height = max(self.winfo_height(), 1)
+        mid = height / 2
+        left = self._pad
+        right = width - self._pad
+        span = max(self._to - self._from, 1e-9)
+        ratio = (self._value() - self._from) / span
+        ratio = max(0.0, min(1.0, ratio))
+        thumb_x = left + (right - left) * ratio
+        trough = 6
+        self.create_polygon(
+            _round_points(left, mid - trough / 2, right, mid + trough / 2, trough / 2),
+            fill="#334155", outline="#334155", smooth=True,
+        )
+        if thumb_x > left + 1:
+            self.create_polygon(
+                _round_points(left, mid - trough / 2, thumb_x, mid + trough / 2, trough / 2),
+                fill="#3B82F6", outline="#3B82F6", smooth=True,
+            )
+        radius = 8 if self._hover or self._dragging else 7
+        fill = "#FFFFFF" if self._dragging else ("#DBEAFE" if self._hover else "#F8FAFC")
+        self.create_oval(
+            thumb_x - radius, mid - radius, thumb_x + radius, mid + radius,
+            fill=fill, outline="#3B82F6", width=2,
+        )
+
+
 class Field(tk.Frame):
-    def __init__(self, parent, variable, font=None, readonly=False):
-        super().__init__(parent, bg=SURFACE, highlightbackground=FIELD_BORDER, highlightthickness=1)
+    def __init__(self, parent, variable, font=None, readonly=False, dark=False):
+        self._dark = bool(dark)
+        bg = ED_FIELD if self._dark else SURFACE
+        fg = ED_TEXT if self._dark else TEXT
+        self._border = ED_LINE if self._dark else FIELD_BORDER
+        super().__init__(parent, bg=bg, highlightbackground=self._border, highlightthickness=1)
         self.entry = tk.Entry(
             self,
             textvariable=variable,
             font=font or (FONT, 10),
             relief="flat",
             bd=0,
-            bg=SURFACE,
-            fg=TEXT,
-            insertbackground=TEXT,
-            readonlybackground="#F8FAFC",
-            disabledbackground="#F3F4F6",
-            disabledforeground="#9CA3AF",
+            bg=bg,
+            fg=fg,
+            insertbackground=fg,
+            readonlybackground=ED_CARD if self._dark else "#F8FAFC",
+            disabledbackground=ED_CARD if self._dark else "#F3F4F6",
+            disabledforeground="#64748B" if self._dark else "#9CA3AF",
             highlightthickness=0,
         )
         if readonly:
@@ -445,21 +904,23 @@ class Field(tk.Frame):
 
     def _focus_in(self, _event=None):
         if str(self.entry.cget("state")) != "disabled":
-            self.configure(highlightbackground=PRIMARY)
+            self.configure(highlightbackground="#3B82F6" if self._dark else PRIMARY)
 
     def _focus_out(self, _event=None):
-        self.configure(highlightbackground=FIELD_BORDER)
+        self.configure(highlightbackground=self._border)
 
 
 class ScrollArea(tk.Frame):
-    def __init__(self, parent):
-        super().__init__(parent, bg=BG)
-        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0, height=1)
-        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+    def __init__(self, parent, bg=BG, dark=False):
+        self._dark = bool(dark)
+        super().__init__(parent, bg=bg)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, height=1)
+        scroll_style = "Editor.Vertical.TScrollbar" if self._dark else "Vertical.TScrollbar"
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview, style=scroll_style)
         self.canvas.configure(yscrollcommand=self.vsb.set)
         self.vsb.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.body = tk.Frame(self.canvas, bg=BG)
+        self.body = tk.Frame(self.canvas, bg=bg)
         self._win = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._sync_region)
         self.canvas.bind("<Configure>", self._sync_region)
@@ -586,19 +1047,26 @@ class StepBar(tk.Frame):
             self._bars[key].configure(bg=PRIMARY if active else LINE)
 
 
-def section(parent, title: str, hint: str = "", wraplength: int = 820) -> tk.Frame:
-    wrap = tk.Frame(parent, bg=BG)
+def section(parent, title: str, hint: str = "", wraplength: int = 820, dark: bool = False) -> tk.Frame:
+    page = ED_BG if dark else BG
+    card = ED_CARD if dark else SURFACE
+    line = ED_LINE if dark else BORDER
+    title_fg = ED_TEXT if dark else TEXT
+    hint_fg = ED_MUTED if dark else MUTED
+    wrap = tk.Frame(parent, bg=page)
     wrap.pack(fill="x", pady=(0, 8))
-    box = tk.Frame(wrap, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
+    box = tk.Frame(wrap, bg=card, highlightbackground=line, highlightthickness=1)
     box.pack(fill="x")
-    inner = tk.Frame(box, bg=SURFACE)
+    inner = tk.Frame(box, bg=card)
     inner.pack(fill="x", padx=14, pady=(8, 10))
-    tk.Label(inner, text=title, font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT, anchor="w").pack(anchor="w")
+    tk.Label(inner, text=title, font=(FONT, 11, "bold"), bg=card, fg=title_fg, anchor="w").pack(anchor="w")
     if hint:
-        tk.Label(
-            inner, text=hint, font=(FONT, 9), bg=SURFACE, fg=MUTED,
+        hint_label = tk.Label(
+            inner, text=hint, font=(FONT, 9), bg=card, fg=hint_fg,
             anchor="w", justify="left", wraplength=wraplength,
-        ).pack(anchor="w", pady=(3, 0))
+        )
+        hint_label.pack(anchor="w", pady=(3, 0))
+        inner._hint_label = hint_label
     return inner
 
 
