@@ -28,6 +28,8 @@ from workbench.edit import (
     clip_index_at,
     delete_clip_at,
     delete_cue,
+    insert_range,
+    remove_range_at,
     clean_export_filename,
     edited_media_suffix,
     edited_subtitle_path,
@@ -62,12 +64,14 @@ _PLAYHEAD = "#F8FAFC"
 _CLIP_ON = "#F59E0B"
 
 
-def _rgb_photo(rgb, max_w: int, max_h: int) -> tk.PhotoImage:
+def _rgb_photo(rgb, max_w: int, max_h: int, allow_upscale: bool = False) -> tk.PhotoImage:
     import numpy as np
 
     height, width = rgb.shape[:2]
-    scale = min(max_w / max(width, 1), max_h / max(height, 1), 1.0)
-    if scale < 0.999:
+    scale = min(max_w / max(width, 1), max_h / max(height, 1))
+    if not allow_upscale:
+        scale = min(scale, 1.0)
+    if abs(scale - 1.0) >= 0.001:
         new_h = max(1, int(height * scale))
         new_w = max(1, int(width * scale))
         ys = np.linspace(0, height - 1, new_h).astype(np.int32)
@@ -249,13 +253,16 @@ class EditDialog:
         self.duration = float(self.info["duration"])
         self.clips = [(0.0, self.duration)]
         self.keeps = list(self.clips)
+        self.drops: list[tuple[float, float]] = []
         self.clip_index = 0
+        self.drop_index = -1
         self.cues: list[Cue] = load_edit_cues(self.subtitle) if self.subtitle else []
         self.cue_index = 0 if self.cues else -1
         self.playhead = 0.0
         self.view_start = 0.0
         self.view_end = self.duration
         self._undo: list[tuple] = []
+        self._redo: list[tuple] = []
         self._closed = False
         self._playing = False
         self._exporting = False
@@ -267,6 +274,9 @@ class EditDialog:
         self._drag_origin = 0.0
         self._frame_serial = -1
         self._photo = None
+        self._preview_win = None
+        self._preview_canvas = None
+        self._preview_photo = None
         self._play_job = None
         self._fallback_frame = None
         self._work_frame = Path(tempfile.mkdtemp(prefix="yt_edit_")) / "frame.png"
@@ -304,14 +314,19 @@ class EditDialog:
         self.win.bind("<Right>", self._on_right_key)
         self.win.bind("<Shift-Left>", self._on_shift_left_key)
         self.win.bind("<Shift-Right>", self._on_shift_right_key)
-        self.win.bind("<Control-z>", lambda _e: self._undo_last())
+        self.win.bind("<Control-z>", self._on_undo_key)
+        self.win.bind("<Control-Z>", self._on_undo_key)
+        self.win.bind("<Control-y>", self._on_redo_key)
+        self.win.bind("<Control-Y>", self._on_redo_key)
+        self.win.bind("<Control-Shift-Z>", self._on_redo_key)
+        self.win.bind("<Control-Shift-z>", self._on_redo_key)
         self.win.bind("<KeyPress-c>", self._on_cut_key)
         self.win.bind("<KeyPress-C>", self._on_cut_key)
         self.win.bind("<Delete>", self._on_delete_key)
         self.win.bind("<Home>", self._on_home_key)
         self.win.bind("<End>", self._on_end_key)
         if self._player_ok:
-            self.status.set("空白鍵播放。C 或「切一刀」分段，點選某一段後按 Delete 刪除。滾輪縮放影軌。")
+            self.status.set("點選影軌上的片段後可刪除或復原。滾輪縮放影軌。")
         else:
             self.status.set(self.player.error or "無法即時播放，改以逐張畫面預覽。")
         self._show_still()
@@ -371,7 +386,7 @@ class EditDialog:
 
         transport = tk.Frame(main, bg=BG)
         transport.pack(fill="x", pady=(8, 0))
-        self.play_btn = Btn(transport, "播放", command=self._toggle_play, compact=True)
+        self.play_btn = Btn(transport, "播放", command=self._toggle_play, compact=True, tooltip="空白鍵")
         self.play_btn.pack(side="left")
         Btn(transport, "－5 秒", command=lambda: self._nudge(-5), compact=True).pack(side="left", padx=(6, 0))
         Btn(transport, "－1 秒", command=lambda: self._nudge(-1), compact=True).pack(side="left", padx=(6, 0))
@@ -389,14 +404,17 @@ class EditDialog:
         tk.Label(transport, textvariable=self.duration_text, font=(FONT, 10), bg=BG, fg=TEXT, anchor="w").pack(
             side="left"
         )
+        Btn(transport, "另開視窗", command=self._open_preview_window, compact=True).pack(side="right")
 
         tools = tk.Frame(main, bg=BG)
         tools.pack(fill="x", pady=(8, 0))
         cut_row = tk.Frame(tools, bg=BG)
         cut_row.pack(fill="x")
-        Btn(cut_row, "切一刀 C", command=self._split_at_playhead, compact=True).pack(side="left")
-        Btn(cut_row, "刪除這一段", command=self._delete_selected_clip, compact=True).pack(side="left", padx=(6, 0))
-        Btn(cut_row, "復原", command=self._undo_last, compact=True).pack(side="left", padx=(6, 0))
+        Btn(cut_row, "切一刀", command=self._split_at_playhead, compact=True, tooltip="C").pack(side="left")
+        self.clip_btn = Btn(cut_row, "刪除這一段", command=self._clip_action, compact=True, tooltip="Delete")
+        self.clip_btn.pack(side="left", padx=(6, 0))
+        Btn(cut_row, "上一動", command=self._undo_last, compact=True, tooltip="Ctrl+Z").pack(side="left", padx=(6, 0))
+        Btn(cut_row, "下一動", command=self._redo_last, compact=True, tooltip="Ctrl+Y").pack(side="left", padx=(6, 0))
         Btn(cut_row, "重設", command=self._reset_keeps, compact=True).pack(side="left", padx=(6, 0))
 
         tk.Label(main, textvariable=self.mark_label, font=(FONT, 9), bg=BG, fg=MUTED, anchor="w").pack(
@@ -581,6 +599,7 @@ class EditDialog:
             except tk.TclError:
                 pass
         self.player.close()
+        self._close_preview_window()
         if self.style_panel is not None:
             self.style_panel.close()
         try:
@@ -603,18 +622,20 @@ class EditDialog:
         except (tk.TclError, RuntimeError):
             pass
 
-    def _snapshot(self) -> None:
+    def _edit_state(self) -> tuple:
         copied = [Cue(cue.start, cue.end, cue.text, cue.translated) for cue in self.cues]
-        self._undo.append((list(self.clips), copied, self.cue_index, self.clip_index))
-        if len(self._undo) > 40:
-            self._undo.pop(0)
+        return (
+            list(self.clips),
+            list(self.drops),
+            copied,
+            self.cue_index,
+            self.clip_index,
+            self.drop_index,
+        )
 
-    def _undo_last(self) -> None:
-        if not self._undo:
-            self.status.set("沒有可以復原的步驟。")
-            return
-        clips, cues, index, clip_index = self._undo.pop()
-        self._set_clips(clips, clip_index)
+    def _apply_edit_state(self, state: tuple) -> None:
+        clips, drops, cues, index, clip_index, drop_index = state
+        self._set_clips(clips, clip_index, drops, drop_index)
         self.cues = cues
         self.cue_index = index if cues else -1
         self._refresh_keep_label()
@@ -622,11 +643,45 @@ class EditDialog:
         self._show_cue_fields()
         self._paint_timeline()
         self._update_caption()
-        self.status.set("已復原上一步。")
 
-    def _set_clips(self, clips: list[tuple[float, float]], clip_index: int | None = None) -> None:
+    def _snapshot(self) -> None:
+        self._undo.append(self._edit_state())
+        if len(self._undo) > 40:
+            self._undo.pop(0)
+        self._redo.clear()
+
+    def _undo_last(self) -> None:
+        if not self._undo:
+            self.status.set("沒有上一動。")
+            return
+        self._redo.append(self._edit_state())
+        self._apply_edit_state(self._undo.pop())
+        self.status.set("已回到上一動。")
+
+    def _redo_last(self) -> None:
+        if not self._redo:
+            self.status.set("沒有下一動。")
+            return
+        self._undo.append(self._edit_state())
+        self._apply_edit_state(self._redo.pop())
+        self.status.set("已前往下一動。")
+
+    def _set_clips(
+        self,
+        clips: list[tuple[float, float]],
+        clip_index: int | None = None,
+        drops: list[tuple[float, float]] | None = None,
+        drop_index: int | None = None,
+    ) -> None:
         self.clips = list(clips)
         self.keeps = list(self.clips)
+        if drops is not None:
+            self.drops = list(drops)
+        if drop_index is not None and 0 <= drop_index < len(self.drops):
+            self.drop_index = drop_index
+            self.clip_index = -1
+            return
+        self.drop_index = -1
         if not self.clips:
             self.clip_index = -1
             return
@@ -634,9 +689,27 @@ class EditDialog:
             found = clip_index_at(self.clips, self.playhead)
             self.clip_index = 0 if found is None else found
             return
+        if clip_index < 0:
+            self.clip_index = -1
+            return
         self.clip_index = min(max(clip_index, 0), len(self.clips) - 1)
 
+    def _refresh_clip_btn(self) -> None:
+        if not hasattr(self, "clip_btn"):
+            return
+        if self.drop_index >= 0:
+            self.clip_btn.configure(text="復原這一段", tooltip="Delete")
+        else:
+            self.clip_btn.configure(text="刪除這一段", tooltip="Delete")
+
     def _refresh_mark_label(self) -> None:
+        self._refresh_clip_btn()
+        if 0 <= self.drop_index < len(self.drops):
+            start, end = self.drops[self.drop_index]
+            self.mark_label.set(
+                f"目前選已刪除的片段，{format_edit_time(start)} 到 {format_edit_time(end)}。"
+            )
+            return
         if self.clip_index < 0 or self.clip_index >= len(self.clips):
             self.mark_label.set("把播放位置移到要切開的地方，按「切一刀」。再點選某一段刪除。")
             return
@@ -645,13 +718,28 @@ class EditDialog:
             f"目前選第 {self.clip_index + 1} 段，{format_edit_time(start)} 到 {format_edit_time(end)}。"
         )
 
+    def _select_at(self, stamp: float) -> None:
+        found = clip_index_at(self.clips, stamp)
+        if found is not None:
+            self.clip_index = found
+            self.drop_index = -1
+            self._refresh_mark_label()
+            return
+        dropped = clip_index_at(self.drops, stamp)
+        if dropped is not None:
+            self.drop_index = dropped
+            self.clip_index = -1
+            self._refresh_mark_label()
+
     def _refresh_keep_label(self) -> None:
         kept = ranges_duration(self.clips)
         if is_full_keep(self.clips, self.duration) and len(self.clips) == 1:
             self.keep_label.set(f"目前保留整支，長度 {format_edit_time(self.duration)}。")
             self._refresh_mark_label()
             return
-        self.keep_label.set(f"目前 {len(self.clips)} 段，合計 {format_edit_time(kept)}。深色是會剪掉的部分。")
+        dropped = ranges_duration(self.drops)
+        extra = f"已刪除 {len(self.drops)} 段，合計 {format_edit_time(dropped)}。" if self.drops else "深色是會剪掉的部分。"
+        self.keep_label.set(f"目前 {len(self.clips)} 段，合計 {format_edit_time(kept)}。{extra}")
         self._refresh_mark_label()
 
     def _split_at_playhead(self) -> None:
@@ -668,6 +756,12 @@ class EditDialog:
         self._paint_timeline()
         self.status.set("已在目前位置切開。點選某一段後，可按「刪除這一段」。")
 
+    def _clip_action(self) -> None:
+        if self.drop_index >= 0:
+            self._restore_selected_drop()
+            return
+        self._delete_selected_clip()
+
     def _delete_selected_clip(self) -> None:
         index = self.clip_index
         if index < 0:
@@ -678,22 +772,45 @@ class EditDialog:
             index = found
         try:
             self._snapshot()
+            start, end = self.clips[index]
             clips = delete_clip_at(self.clips, index)
+            drops = insert_range(self.drops, start, end)
         except Exception as exc:
             if self._undo:
                 self._undo.pop()
             messagebox.showwarning("提示", str(exc), parent=self.win)
             return
         next_index = min(index, len(clips) - 1)
-        self._set_clips(clips, next_index)
+        self._set_clips(clips, next_index, drops, -1)
         start, _end = clips[next_index]
         self._refresh_keep_label()
         self._seek(start)
         self.status.set("已刪除這一段。播放時會跳過剪掉的部分。")
 
+    def _restore_selected_drop(self) -> None:
+        index = self.drop_index
+        if index < 0 or index >= len(self.drops):
+            messagebox.showwarning("提示", "請先在影軌上點選要復原的已刪除片段。", parent=self.win)
+            return
+        try:
+            self._snapshot()
+            start, end = self.drops[index]
+            drops = remove_range_at(self.drops, index, "請先在影軌上點選要復原的已刪除片段。")
+            clips = insert_range(self.clips, start, end)
+        except Exception as exc:
+            if self._undo:
+                self._undo.pop()
+            messagebox.showwarning("提示", str(exc), parent=self.win)
+            return
+        found = clip_index_at(clips, start)
+        self._set_clips(clips, 0 if found is None else found, drops, -1)
+        self._refresh_keep_label()
+        self._seek(start)
+        self.status.set("已復原這一段。")
+
     def _reset_keeps(self) -> None:
         self._snapshot()
-        self._set_clips([(0.0, self.duration)], 0)
+        self._set_clips([(0.0, self.duration)], 0, [], -1)
         self._refresh_keep_label()
         self._paint_timeline()
         self.status.set("已重設成保留整支影片。")
@@ -725,18 +842,15 @@ class EditDialog:
                 self._toggle_subtitle_panel()
             self._reload_cue_list()
             self._show_cue_fields()
-        found = clip_index_at(self.clips, stamp)
-        if found is not None and event.y < 70:
-            self.clip_index = found
-            self._refresh_mark_label()
+        if event.y < 70:
+            self._select_at(stamp)
         self._drag_mode = "seek"
         self._seek(stamp)
 
     def _on_timeline_drag(self, event) -> None:
         stamp = self._x_to_time(event.x, self.timeline.winfo_width())
-        found = clip_index_at(self.clips, stamp)
-        if found is not None:
-            self.clip_index = found
+        if event.y < 70:
+            self._select_at(stamp)
         self._seek(stamp)
 
     def _on_timeline_release(self, _event=None) -> None:
@@ -865,10 +979,7 @@ class EditDialog:
 
     def _seek(self, stamp: float) -> None:
         self.playhead = min(self.duration, max(0.0, float(stamp)))
-        found = clip_index_at(self.clips, self.playhead)
-        if found is not None:
-            self.clip_index = found
-            self._refresh_mark_label()
+        self._select_at(self.playhead)
         self._ensure_playhead_visible()
         self._update_time_label()
         self._paint_timeline()
@@ -896,6 +1007,18 @@ class EditDialog:
         self._toggle_play()
         return "break"
 
+    def _on_undo_key(self, _event=None) -> str | None:
+        if self._typing():
+            return None
+        self._undo_last()
+        return "break"
+
+    def _on_redo_key(self, _event=None) -> str | None:
+        if self._typing():
+            return None
+        self._redo_last()
+        return "break"
+
     def _on_cut_key(self, _event=None) -> str | None:
         if self._typing():
             return None
@@ -905,7 +1028,7 @@ class EditDialog:
     def _on_delete_key(self, _event=None) -> str | None:
         if self._typing():
             return None
-        self._delete_selected_clip()
+        self._clip_action()
         return "break"
 
     def _on_home_key(self, _event=None) -> str | None:
@@ -939,6 +1062,7 @@ class EditDialog:
         if self._player_ok:
             self.player.pause()
             self.playhead = min(self.duration, max(0.0, self.player.position()))
+        self._select_at(self.playhead)
         self._update_time_label()
         self._paint_timeline()
         self._show_still()
@@ -960,10 +1084,7 @@ class EditDialog:
                     if self._player_ok:
                         self.player.play()
             else:
-                found = clip_index_at(self.clips, self.playhead)
-                if found is not None:
-                    self.clip_index = found
-                    self._refresh_mark_label()
+                self._select_at(self.playhead)
                 self._ensure_playhead_visible()
                 self._update_time_label()
                 self._paint_timeline()
@@ -1006,7 +1127,18 @@ class EditDialog:
                 last_label_x = x
             tick += step
 
-        canvas.create_rectangle(0, 28, width, 68, fill=_DROP, outline="")
+        canvas.create_rectangle(0, 28, width, 68, fill=_TRACK_BG, outline="")
+        for index, (start, end) in enumerate(self.drops):
+            if end < self.view_start or start > self.view_end:
+                continue
+            x1 = self._time_to_x(max(start, self.view_start), width)
+            x2 = self._time_to_x(min(end, self.view_end), width)
+            if x2 - x1 > 3:
+                x1 += 1
+                x2 -= 1
+            canvas.create_rectangle(x1, 32, x2, 64, fill=_DROP, outline="")
+            if index == self.drop_index:
+                canvas.create_rectangle(x1, 32, x2, 64, fill="", outline="#F8FAFC", width=2)
         for index, (start, end) in enumerate(self.clips):
             if end < self.view_start or start > self.view_end:
                 continue
@@ -1049,46 +1181,101 @@ class EditDialog:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _open_preview_window(self) -> None:
+        if self._preview_win is not None:
+            try:
+                if self._preview_win.winfo_exists():
+                    self._preview_win.deiconify()
+                    self._preview_win.lift()
+                    self._preview_win.focus_force()
+                    self._draw_preview()
+                    return
+            except tk.TclError:
+                pass
+            self._preview_win = None
+            self._preview_canvas = None
+        win = tk.Toplevel(self.win)
+        win.title("預覽")
+        win.configure(bg="#111827")
+        win.minsize(480, 270)
+        canvas = tk.Canvas(win, bg="#111827", highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        canvas.bind("<Configure>", lambda _e: self._draw_preview())
+        win.protocol("WM_DELETE_WINDOW", self._close_preview_window)
+        self._preview_win = win
+        self._preview_canvas = canvas
+        center_window(win, 960, 540)
+        self._draw_preview()
+
+    def _close_preview_window(self) -> None:
+        win = self._preview_win
+        self._preview_win = None
+        self._preview_canvas = None
+        self._preview_photo = None
+        if win is None:
+            return
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
+
     def _draw_preview(self) -> None:
         if self._closed:
             return
-        canvas_w = max(self.canvas.winfo_width(), 1)
-        canvas_h = max(self.canvas.winfo_height(), 1)
-        if self.info["audio_only"]:
-            self.canvas.delete("all")
-            self.canvas.create_text(canvas_w / 2, canvas_h / 2, text="聲音檔", fill="#E5E7EB", font=(FONT, 18, "bold"))
-            self._draw_preview_captions(0, 0, canvas_w, canvas_h)
-            return
-        photo = None
-        if self._player_ok:
+        frame = None
+        if self._player_ok and not self.info["audio_only"]:
             frame, serial = self.player.frame()
             if frame is not None:
-                photo = _rgb_photo(frame, canvas_w, canvas_h)
                 self._frame_serial = serial
+        self._photo = self._draw_preview_on(self.canvas, frame, allow_upscale=False)
+        if self._preview_canvas is not None:
+            try:
+                if self._preview_canvas.winfo_exists():
+                    self._preview_photo = self._draw_preview_on(
+                        self._preview_canvas, frame, allow_upscale=True,
+                    )
+            except tk.TclError:
+                self._preview_win = None
+                self._preview_canvas = None
+                self._preview_photo = None
+
+    def _draw_preview_on(self, canvas: tk.Canvas, frame, allow_upscale: bool):
+        canvas_w = max(canvas.winfo_width(), 1)
+        canvas_h = max(canvas.winfo_height(), 1)
+        if self.info["audio_only"]:
+            canvas.delete("all")
+            canvas.create_text(canvas_w / 2, canvas_h / 2, text="聲音檔", fill="#E5E7EB", font=(FONT, 18, "bold"))
+            self._draw_preview_captions(canvas, 0, 0, canvas_w, canvas_h)
+            return None
+        photo = None
+        if frame is not None:
+            photo = _rgb_photo(frame, canvas_w, canvas_h, allow_upscale=allow_upscale)
         elif self._fallback_frame and Path(self._fallback_frame).is_file():
             try:
                 photo = tk.PhotoImage(file=str(self._fallback_frame))
             except tk.TclError:
                 photo = None
         if photo is None:
-            return
-        self._photo = photo
-        self.canvas.delete("all")
-        self.canvas.create_image(canvas_w // 2, canvas_h // 2, image=photo)
+            return None
+        canvas.delete("all")
+        canvas.create_image(canvas_w // 2, canvas_h // 2, image=photo)
         photo_w = max(photo.width(), 1)
         photo_h = max(photo.height(), 1)
         origin_x = canvas_w // 2 - photo_w // 2
         origin_y = canvas_h // 2 - photo_h // 2
-        self._draw_preview_captions(origin_x, origin_y, photo_w, photo_h)
+        self._draw_preview_captions(canvas, origin_x, origin_y, photo_w, photo_h)
+        return photo
 
-    def _draw_preview_captions(self, origin_x: float, origin_y: float, video_w: int, video_h: int) -> None:
+    def _draw_preview_captions(
+        self, canvas: tk.Canvas, origin_x: float, origin_y: float, video_w: int, video_h: int,
+    ) -> None:
         if self.style_panel is not None and self.cues:
             self.style_panel.draw_on_preview(
-                self.canvas, origin_x, origin_y, video_w, video_h, self.cues, self.playhead,
+                canvas, origin_x, origin_y, video_w, video_h, self.cues, self.playhead,
             )
             return
         video_bottom = origin_y + video_h
-        self._draw_caption_overlay(origin_x + video_w / 2, video_bottom, max(80, video_w - 32))
+        self._draw_caption_overlay(canvas, origin_x + video_w / 2, video_bottom, max(80, video_w - 32))
 
     def _current_caption(self) -> str:
         for cue in self.cues:
@@ -1096,7 +1283,7 @@ class EditDialog:
                 return cue.text
         return ""
 
-    def _draw_caption_overlay(self, cx: float, video_bottom: float, wrap: int) -> None:
+    def _draw_caption_overlay(self, canvas: tk.Canvas, cx: float, video_bottom: float, wrap: int) -> None:
         text = self._current_caption().strip()
         if not text:
             return
@@ -1106,11 +1293,11 @@ class EditDialog:
             (-2, 0), (2, 0), (0, -2), (0, 2),
             (-1, -1), (-1, 1), (1, -1), (1, 1),
         ):
-            self.canvas.create_text(
+            canvas.create_text(
                 cx + dx, y + dy, text=text, fill="#111111", font=font,
                 width=wrap, justify="center", anchor="s",
             )
-        self.canvas.create_text(
+        canvas.create_text(
             cx, y, text=text, fill="#FFFFFF", font=font,
             width=wrap, justify="center", anchor="s",
         )

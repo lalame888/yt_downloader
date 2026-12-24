@@ -241,6 +241,30 @@ def delete_clip_at(clips: list[tuple[float, float]], index: int) -> list[tuple[f
     return clips[:index] + clips[index + 1 :]
 
 
+def insert_range(
+    ranges: list[tuple[float, float]],
+    start: float,
+    end: float,
+) -> list[tuple[float, float]]:
+    """把一段時間插回清單，並依開始時間排序。"""
+    left, right = sorted((float(start), float(end)))
+    if right - left < _MIN_KEEP:
+        raise RuntimeError("這一段太短，無法復原。")
+    next_ranges = list(ranges) + [(left, right)]
+    next_ranges.sort()
+    return next_ranges
+
+
+def remove_range_at(
+    ranges: list[tuple[float, float]],
+    index: int,
+    empty_message: str,
+) -> list[tuple[float, float]]:
+    if index < 0 or index >= len(ranges):
+        raise RuntimeError(empty_message)
+    return ranges[:index] + ranges[index + 1 :]
+
+
 def ranges_duration(ranges: list[tuple[float, float]]) -> float:
     return sum(max(0.0, end - start) for start, end in ranges)
 

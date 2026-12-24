@@ -107,12 +107,15 @@ def center_window(win: tk.Misc, width: int, height: int) -> None:
 class Btn(tk.Label):
     """可上色的按鈕。Windows 主題會忽略 tk.Button 的背景色，所以用 Label 畫。"""
 
-    def __init__(self, parent, text, command=None, variant="secondary", compact=False, state="normal"):
+    def __init__(self, parent, text, command=None, variant="secondary", compact=False, state="normal", tooltip=None):
         self._spec = _BTN_SPEC[variant]
         self._command = command
         self._state = "normal"
         self._hover = False
         self._pressed = False
+        self._tooltip = str(tooltip).strip() if tooltip else ""
+        self._tip_win = None
+        self._tip_job = None
         font = (FONT, 9 if compact else (11 if variant == "primary" else 10))
         if variant == "primary":
             font = font + ("bold",)
@@ -129,24 +132,86 @@ class Btn(tk.Label):
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Destroy>", self._on_destroy, add="+")
         if state != "normal":
             self._state = str(state)
         self._paint()
 
+    def set_tooltip(self, text: str | None) -> None:
+        self._tooltip = str(text).strip() if text else ""
+        if not self._tooltip:
+            self._hide_tooltip()
+
     def _on_enter(self, _event=None):
         self._hover = True
         self._paint()
+        self._schedule_tooltip()
 
     def _on_leave(self, _event=None):
         self._hover = False
         self._pressed = False
         self._paint()
+        self._hide_tooltip()
 
     def _on_press(self, _event=None):
         if self._state == "disabled":
             return
         self._pressed = True
         self._paint()
+        self._hide_tooltip()
+
+    def _on_destroy(self, _event=None):
+        self._hide_tooltip()
+
+    def _schedule_tooltip(self) -> None:
+        self._cancel_tooltip_job()
+        if not self._tooltip:
+            return
+        self._tip_job = self.after(400, self._show_tooltip)
+
+    def _cancel_tooltip_job(self) -> None:
+        if self._tip_job is None:
+            return
+        try:
+            self.after_cancel(self._tip_job)
+        except tk.TclError:
+            pass
+        self._tip_job = None
+
+    def _show_tooltip(self) -> None:
+        self._tip_job = None
+        if not self._tooltip or not self._hover:
+            return
+        self._hide_tooltip()
+        tip = tk.Toplevel(self)
+        tip.withdraw()
+        tip.overrideredirect(True)
+        tip.configure(bg="#111827")
+        try:
+            tip.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(
+            tip, text=self._tooltip, font=(FONT, 8), bg="#111827", fg="#F8FAFC",
+            padx=8, pady=4,
+        ).pack()
+        tip.update_idletasks()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 6
+        tip.geometry(f"+{x}+{y}")
+        tip.deiconify()
+        self._tip_win = tip
+
+    def _hide_tooltip(self) -> None:
+        self._cancel_tooltip_job()
+        win = self._tip_win
+        self._tip_win = None
+        if win is None:
+            return
+        try:
+            win.destroy()
+        except tk.TclError:
+            pass
 
     def _on_release(self, event):
         pressed = self._pressed
@@ -177,6 +242,8 @@ class Btn(tk.Label):
             kw = {**cnf, **kw}
         if "command" in kw:
             self._command = kw.pop("command")
+        if "tooltip" in kw:
+            self.set_tooltip(kw.pop("tooltip"))
         state = kw.pop("state", None)
         if kw:
             super().configure(**kw)
