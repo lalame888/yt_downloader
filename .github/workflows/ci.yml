@@ -24,7 +24,7 @@ jobs:
       - name: Compile-check Python files
         shell: pwsh
         run: |
-          python -m py_compile media_tools.py yt_downloader.py ui_widgets.py ai_prompts.py auth_sync.py updater.py build_release.py .github/scripts/release_notes.py
+          python -m py_compile media_tools.py yt_downloader.py ui_widgets.py ai_prompts.py auth_sync.py updater.py build_release.py edit_ui.py .github/scripts/release_notes.py
           python -m compileall -q workbench
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

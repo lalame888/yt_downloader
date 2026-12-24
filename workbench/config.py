@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 APP_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DOWNLOADS = APP_DIR / "downloads"
 

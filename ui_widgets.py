@@ -20,7 +20,7 @@ STEPS = (
     ("download", "1", "下載"),
     ("whisper", "2", "轉字幕"),
     ("translate", "3", "翻譯"),
-    ("mux", "4", "封入"),
+    ("edit", "4", "剪輯"),
 )
 
 _BTN_SPEC = {
@@ -388,15 +388,16 @@ class ScrollArea(tk.Frame):
     def __init__(self, parent):
         super().__init__(parent, bg=BG)
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, bd=0, height=1)
-        self.vsb = ttk.Scrollbar(self, command=self.canvas.yview)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.vsb.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.body = tk.Frame(self.canvas, bg=BG)
         self._win = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._sync_region)
         self.canvas.bind("<Configure>", self._sync_region)
         self._wheel_bound = False
-        self._bar_shown = False
+        self._bar_shown = True
         self._syncing = False
 
     def _content_height(self) -> int:
@@ -429,7 +430,7 @@ class ScrollArea(tk.Frame):
         needed = not self._fits()
         if needed and not self._bar_shown:
             self._bar_shown = True
-            self.vsb.pack(side="right", fill="y")
+            self.vsb.pack(side="right", fill="y", before=self.canvas)
             return True
         if not needed and self._bar_shown:
             self._bar_shown = False
@@ -518,7 +519,7 @@ class StepBar(tk.Frame):
             self._bars[key].configure(bg=PRIMARY if active else LINE)
 
 
-def section(parent, title: str, hint: str = "") -> tk.Frame:
+def section(parent, title: str, hint: str = "", wraplength: int = 820) -> tk.Frame:
     wrap = tk.Frame(parent, bg=BG)
     wrap.pack(fill="x", pady=(0, 8))
     box = tk.Frame(wrap, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
@@ -529,7 +530,7 @@ def section(parent, title: str, hint: str = "") -> tk.Frame:
     if hint:
         tk.Label(
             inner, text=hint, font=(FONT, 9), bg=SURFACE, fg=MUTED,
-            anchor="w", justify="left", wraplength=820,
+            anchor="w", justify="left", wraplength=wraplength,
         ).pack(anchor="w", pady=(3, 0))
     return inner
 

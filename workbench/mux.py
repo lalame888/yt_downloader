@@ -1085,6 +1085,7 @@ def mux_subtitle(
     size: str = "source",
     output_stem: str | None = None,
     style: SubtitleStyle | None = None,
+    dest: Path | None = None,
 ) -> Path:
     media = Path(media)
     subtitle = Path(subtitle)
@@ -1099,8 +1100,14 @@ def mux_subtitle(
     prefix, lang_desc = subtitle_prefix_info(subtitle)
     if lang_desc:
         _emit(on_progress, f"偵測字幕語言：{lang_desc}，檔名前綴使用 {prefix}")
-    stem = safe_output_stem(output_stem or "") or mux_output_stem(media, subtitle)
-    dest = media.with_name(stem + ".mp4")
+    if dest is None:
+        stem = safe_output_stem(output_stem or "") or mux_output_stem(media, subtitle)
+        dest = media.with_name(stem + ".mp4")
+    else:
+        dest = Path(dest)
+        if dest.suffix.lower() != ".mp4":
+            dest = dest.with_suffix(".mp4")
+        dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.resolve() == media.resolve():
         raise RuntimeError("輸出檔名和來源檔相同，請改一個名字。")
     work = dest.with_name(dest.stem + ".part.mp4")

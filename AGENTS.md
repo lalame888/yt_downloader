@@ -1,6 +1,6 @@
 # 接手說明
 
-這是 Windows 桌面程式「影片工作台」。流程是下載或錄直播、轉字幕、翻譯、把字幕燒進影片。
+這是 Windows 桌面程式「影片工作台」。流程是下載或錄直播、轉字幕、翻譯，以及把字幕燒進全片；需要時再開剪輯視窗剪片段。
 
 改完原始碼後，要關掉程式再重新打開，執行中的視窗不會載入新程式。
 
@@ -9,6 +9,8 @@
 | 要改的事 | 檔案 |
 | --- | --- |
 | 視窗、四個步驟、按鈕何時出現 | `yt_downloader.py` |
+| 剪輯視窗 | `edit_ui.py` |
+| 剪輯視窗右側的字幕設定 | `subtitle_style_ui.py` |
 | 按鈕、勾選框、輸入框、配色 | `ui_widgets.py` |
 | 交給其他 AI 的翻譯提示 | `ai_prompts.py` |
 | 版本號、語言、模型、Transcribe 切字幕常數 | `workbench/config.py` |
@@ -24,6 +26,7 @@
 | 轉字幕入口 | `workbench/pipeline.py` |
 | Google 翻譯、合併多個字幕檔 | `workbench/translate.py` |
 | 字幕語言與燒錄 | `workbench/mux.py` |
+| 剪輯影片、依剪輯重算字幕時間 | `workbench/edit.py` |
 | 自動更新 | `updater.py` |
 | 打包 | `build_release.py` |
 

@@ -1,4 +1,4 @@
-"""YouTube 下載、語音轉字幕、字幕翻譯、字幕封入影片。"""
+"""YouTube 下載、語音轉字幕、字幕翻譯、剪輯與字幕封入。"""
 
 from __future__ import annotations
 
@@ -7,14 +7,13 @@ from ctypes import wintypes
 import os
 import re
 import subprocess
-import tempfile
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from auth_sync import (
     SITE_YOUTUBE,
@@ -42,15 +41,8 @@ from media_tools import (
     install_requirements,
     is_stopped,
     BURN_SIZE_CHOICES,
-    SUBTITLE_ALIGNMENTS,
-    SUBTITLE_FONTS,
     VIDEO_QUALITY_CHOICES,
     SubtitleStyle,
-    cue_char_count,
-    default_preview_cue_index,
-    delete_subtitle_preset,
-    list_subtitle_presets,
-    load_preview_cues,
     load_subtitle_style,
     match_burn_size,
     match_code,
@@ -58,18 +50,12 @@ from media_tools import (
     match_video_quality,
     merge_subtitle_files,
     mux_output_stem,
-    safe_output_stem,
     mux_subtitle,
     open_folder,
-    render_subtitle_preview,
-    save_subtitle_preset,
-    save_subtitle_style,
+    safe_output_stem,
     subtitle_prefix_info,
-    subtitle_safe_box_pixels,
     transcribe_source,
     translate_subtitle,
-    wrap_capacity_for_style,
-    wrap_width_for_style,
     word_subtitle_path,
 )
 from updater import (
@@ -87,6 +73,8 @@ from ai_prompts import (
     ai_subtitle_prompt,
     transcribe_word_prompt,
 )
+from edit_ui import EditDialog
+from workbench.edit import next_available_path
 from ui_widgets import (
     BG,
     BORDER,
@@ -663,7 +651,7 @@ class UpdateDialog:
         if self.is_busy_fn():
             messagebox.showwarning(
                 "無法立即更新",
-                "目前仍有下載、轉字幕、翻譯或封裝作業正在進行中。\n請等任務完成或按「停止」後再執行更新。",
+                "目前仍有下載、轉字幕、翻譯、封裝或剪輯作業正在進行中。\n請等任務完成或按「停止」後再執行更新。",
                 parent=self.win,
             )
             return
@@ -768,898 +756,6 @@ class UpdateDialog:
             pass
 
 
-_ALIGN_GRID = (
-    (7, 8, 9),
-    (4, 5, 6),
-    (1, 2, 3),
-)
-_ALIGN_LABELS = {code: label for code, label in SUBTITLE_ALIGNMENTS}
-_FONT_LABELS = {name: label for name, label in SUBTITLE_FONTS}
-_FONT_NAMES = {label: name for name, label in SUBTITLE_FONTS}
-_COLOR_CHIPS = (
-    ("#FFFFFF", "白"),
-    ("#FFE566", "黃"),
-    ("#7DD3FC", "藍"),
-    ("#000000", "黑"),
-)
-
-
-class SubtitlePreviewDialog:
-    """封入步驟的字幕樣式預覽與設定視窗。"""
-
-    def __init__(self, parent: tk.Tk, media: Path, subtitle: Path, style: SubtitleStyle, on_saved):
-        self.parent = parent
-        self.media = Path(media)
-        self.subtitle = Path(subtitle)
-        self.on_saved = on_saved
-        self.style = style.clamp()
-        self.cues = load_preview_cues(self.subtitle, self.style)
-        self.cue_index = default_preview_cue_index(self.cues)
-        self._overlap_here = False
-        self._photo = None
-        self._src_photo = None
-        self._job = 0
-        self._after_id = None
-        self._closed = False
-        self._syncing = False
-        self._frame_key = None
-        self._render_lock = threading.Lock()
-        self._work = Path(tempfile.mkdtemp(prefix="yt_sub_preview_"))
-        self._preview_path = self._work / "preview.png"
-        self._zoom = 1.0
-        self._pan_x = 0
-        self._pan_y = 0
-        self._pan_drag = None
-
-        self.win = tk.Toplevel(parent)
-        self.win.title("字幕樣式預覽")
-        self.win.minsize(980, 680)
-        self.win.configure(bg=BG)
-        self.win.resizable(True, True)
-        self.win.protocol("WM_DELETE_WINDOW", self.close)
-
-        self.status = tk.StringVar(value="正在準備預覽…")
-        self.preset_name = tk.StringVar(value="")
-        self.font_label = tk.StringVar(value=_FONT_LABELS.get(self.style.font_name, self.style.font_name))
-        self.font_size = tk.IntVar(value=self.style.font_size)
-        self.bold = tk.BooleanVar(value=self.style.bold)
-        self.italic = tk.BooleanVar(value=self.style.italic)
-        self.primary_color = tk.StringVar(value=self.style.primary_color)
-        self.outline_color = tk.StringVar(value=self.style.outline_color)
-        self.outline = tk.DoubleVar(value=self.style.outline)
-        self.shadow = tk.DoubleVar(value=self.style.shadow)
-        self.alignment = tk.IntVar(value=self.style.alignment)
-        self.offset_x = tk.IntVar(value=self.style.offset_x)
-        self.offset_y = tk.IntVar(value=self.style.offset_y)
-        self.pad_left = tk.IntVar(value=self.style.pad_left)
-        self.pad_right = tk.IntVar(value=self.style.pad_right)
-        self.pad_v = tk.IntVar(value=self.style.pad_v)
-        self.wrap_width = tk.IntVar(value=self.style.wrap_width)
-        self.show_safe_mask = tk.BooleanVar(value=False)
-        self.wrap_hint = tk.StringVar(value="")
-        self.cue_label = tk.StringVar(value="")
-        self.zoom_label = tk.StringVar(value="100%")
-        self._editing_entry = None
-        self._entry_commits: dict[tk.Entry, object] = {}
-        self._tip_index = None
-        self._timeline_dragging = False
-
-        self._build_ui()
-        self.win.bind("<Button-1>", self._commit_entry_if_click_outside, add="+")
-        self._refresh_presets()
-        self._sync_wrap_hint()
-        self._update_cue_label()
-        self._paint_timeline()
-        center_window(self.win, 1180, 780)
-        self._enable_window_maximize()
-        self._schedule_preview(immediate=True)
-
-    def _build_ui(self) -> None:
-        bottom = tk.Frame(self.win, bg="#F8FAFC", highlightbackground=BORDER, highlightthickness=1)
-        bottom.pack(fill="x", side="bottom")
-        inner = tk.Frame(bottom, bg="#F8FAFC")
-        inner.pack(fill="x", padx=18, pady=10)
-        tk.Label(
-            inner, textvariable=self.status, font=(FONT, 9), fg=TEXT, bg="#F8FAFC",
-            anchor="w", justify="left", wraplength=620,
-        ).pack(side="left", fill="x", expand=True)
-        Btn(inner, "關閉", command=self.close, compact=True).pack(side="right", padx=(8, 0))
-        Btn(inner, "儲存並套用", command=self._save_default, variant="primary", compact=True).pack(side="right")
-
-        body = tk.Frame(self.win, bg=BG)
-        body.pack(fill="both", expand=True, padx=16, pady=(14, 8))
-        body.columnconfigure(0, weight=3)
-        body.columnconfigure(1, weight=2)
-        body.rowconfigure(0, weight=1)
-
-        left = tk.Frame(body, bg=BG)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        tk.Label(left, text="加上字幕後的樣子", font=(FONT, 14, "bold"), bg=BG, fg=TEXT, anchor="w").pack(anchor="w")
-        tk.Label(
-            left,
-            text="預覽會用目前參數把字幕燒到畫面上。尺寸以 1920×1080 為準，其他解析度會等比縮放。",
-            font=(FONT, 9), bg=BG, fg=MUTED, anchor="w", justify="left", wraplength=640,
-        ).pack(anchor="w", pady=(4, 8))
-        preview_box = tk.Frame(left, bg="#111827", highlightbackground=BORDER, highlightthickness=1)
-        preview_box.pack(fill="both", expand=True)
-        self.timeline = tk.Canvas(
-            preview_box, height=34, bg="#111827", highlightthickness=0, bd=0, cursor="hand2",
-        )
-        self.timeline.pack(fill="x", side="top", padx=10, pady=(8, 0))
-        self.timeline.bind("<Configure>", lambda _e: self._paint_timeline())
-        self.timeline.bind("<Button-1>", self._on_timeline_press)
-        self.timeline.bind("<B1-Motion>", self._on_timeline_drag)
-        self.timeline.bind("<ButtonRelease-1>", self._on_timeline_release)
-        self.timeline.bind("<Motion>", self._on_timeline_hover)
-        self.timeline.bind("<Leave>", self._hide_timeline_tip)
-        self._tip_win = None
-        self._tip_label = None
-        self.canvas = tk.Canvas(preview_box, bg="#111827", highlightthickness=0, bd=0, cursor="fleur")
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", lambda _e: self._draw_preview())
-        self.canvas.bind("<MouseWheel>", self._on_preview_wheel)
-        self.canvas.bind("<ButtonPress-1>", self._on_preview_pan_start)
-        self.canvas.bind("<B1-Motion>", self._on_preview_pan_move)
-        self.canvas.bind("<ButtonRelease-1>", self._on_preview_pan_end)
-
-        nav = tk.Frame(left, bg=BG)
-        nav.pack(fill="x", pady=(8, 0))
-        Btn(nav, "上一句", command=lambda: self._shift_cue(-1), compact=True).pack(side="left")
-        Btn(nav, "下一句", command=lambda: self._shift_cue(1), compact=True).pack(side="left", padx=(8, 0))
-        tk.Label(nav, textvariable=self.cue_label, font=(FONT, 9), bg=BG, fg=MUTED, anchor="w").pack(
-            side="left", padx=(12, 0)
-        )
-        Btn(nav, "最長句", command=self._jump_longest_cue, compact=True).pack(side="right")
-        Btn(nav, "符合", command=self._reset_preview_zoom, compact=True).pack(side="right", padx=(0, 8))
-        tk.Label(nav, textvariable=self.zoom_label, font=(FONT, 9), bg=BG, fg=MUTED, width=5, anchor="e").pack(
-            side="right", padx=(0, 6)
-        )
-        Btn(nav, "放大", command=lambda: self._nudge_preview_zoom(1), compact=True).pack(side="right", padx=(0, 6))
-        Btn(nav, "縮小", command=lambda: self._nudge_preview_zoom(-1), compact=True).pack(side="right", padx=(0, 6))
-
-        right_wrap = tk.Frame(body, bg=BG)
-        right_wrap.grid(row=0, column=1, sticky="nsew")
-        scroll = ScrollArea(right_wrap)
-        scroll.pack(fill="both", expand=True)
-        form = tk.Frame(scroll.body, bg=BG)
-        form.pack(fill="x", padx=(0, 8), pady=(0, 8))
-        self._build_form(form)
-        scroll.bind_wheel()
-
-        for variable in (
-            self.font_label, self.font_size, self.bold, self.italic, self.primary_color, self.outline_color,
-            self.outline, self.shadow, self.alignment, self.offset_x, self.offset_y, self.pad_left,
-            self.pad_right, self.pad_v, self.wrap_width,
-        ):
-            variable.trace_add("write", self._on_style_changed)
-
-    def _build_form(self, form: tk.Frame) -> None:
-        presets = section(form, "設定組合", "可把常用參數存成命名組合，之後一鍵套用。")
-        row = tk.Frame(presets, bg=SURFACE)
-        row.pack(fill="x", pady=(8, 0))
-        self.preset_combo = ttk.Combobox(row, textvariable=self.preset_name, state="readonly", font=(FONT, 10))
-        self.preset_combo.pack(side="left", fill="x", expand=True)
-        Btn(row, "套用", command=self._apply_preset, compact=True).pack(side="left", padx=(8, 0))
-        preset_btns = tk.Frame(presets, bg=SURFACE)
-        preset_btns.pack(fill="x", pady=(8, 0))
-        Btn(preset_btns, "儲存成組合", command=self._save_preset, compact=True).pack(side="left")
-        Btn(preset_btns, "刪除組合", command=self._delete_preset, compact=True).pack(side="left", padx=(8, 0))
-        Btn(preset_btns, "還原成目前預設", command=self._restore_saved, compact=True).pack(side="left", padx=(8, 0))
-
-        font = section(form, "字體與樣式")
-        tk.Label(font, text="字體", font=(FONT, 9), bg=SURFACE, fg=MUTED, anchor="w").pack(anchor="w", pady=(8, 0))
-        ttk.Combobox(
-            font, textvariable=self.font_label, state="readonly", font=(FONT, 10),
-            values=[label for _name, label in SUBTITLE_FONTS],
-        ).pack(fill="x", pady=(4, 0))
-        self._scale_row(font, "字體大小", self.font_size, 16, 96)
-        flags = tk.Frame(font, bg=SURFACE)
-        flags.pack(fill="x", pady=(8, 0))
-        Check(flags, text="粗體", variable=self.bold).pack(side="left", padx=(0, 16))
-        Check(flags, text="斜體", variable=self.italic).pack(side="left")
-        self._color_row(font, "文字顏色", self.primary_color)
-        self._color_row(font, "外框顏色", self.outline_color)
-        self._scale_row(font, "外框粗細", self.outline, 0, 8, resolution=0.5)
-        self._scale_row(font, "陰影", self.shadow, 0, 8, resolution=0.5)
-
-        place = section(
-            form, "位置",
-            "先選字幕靠哪一邊，再用偏移微調。水平正值往右、負值往左；垂直正值往下、負值往上。",
-        )
-        grid = tk.Frame(place, bg=SURFACE)
-        grid.pack(anchor="w", pady=(8, 0))
-        self._align_btns: dict[int, tk.Label] = {}
-        for r, codes in enumerate(_ALIGN_GRID):
-            for c, code in enumerate(codes):
-                btn = tk.Label(
-                    grid, text=_ALIGN_LABELS[code], font=(FONT, 9), width=6, pady=6, cursor="hand2",
-                )
-                btn.grid(row=r, column=c, padx=3, pady=3)
-                btn.bind("<Button-1>", lambda _e, value=code: self.alignment.set(value))
-                self._align_btns[code] = btn
-        self.alignment.trace_add("write", lambda *_: self._paint_alignment())
-        self._paint_alignment()
-        self._scale_row(place, "水平偏移", self.offset_x, -400, 400)
-        self._scale_row(place, "垂直偏移", self.offset_y, -300, 300)
-
-        pad = section(
-            form, "留白與換行",
-            "留白決定字幕可以出現的範圍，對齊會貼齊這個範圍的邊緣或在範圍內置中。"
-            "每行最大寬度用來控制一行不要太長；若安全區放不下，會自動改短。中日文字算 2、英數算 1。",
-        )
-        self._scale_row(pad, "左邊留白", self.pad_left, 0, 400)
-        self._scale_row(pad, "右邊留白", self.pad_right, 0, 400)
-        self._scale_row(pad, "上下留白", self.pad_v, 0, 240)
-        Check(
-            pad, text="顯示留白範圍", variable=self.show_safe_mask, command=self._draw_preview,
-        ).pack(anchor="w", pady=(10, 0))
-        self._scale_row(pad, "每行最大寬度", self.wrap_width, 12, 120)
-        tk.Label(pad, textvariable=self.wrap_hint, font=(FONT, 9), bg=SURFACE, fg=MUTED, anchor="w", justify="left").pack(
-            anchor="w", pady=(6, 0)
-        )
-
-    def _scale_row(self, parent, title: str, variable, low, high, resolution=1) -> None:
-        row = tk.Frame(parent, bg=SURFACE)
-        row.pack(fill="x", pady=(8, 0))
-        tk.Label(row, text=title, font=(FONT, 9), bg=SURFACE, fg=MUTED, width=12, anchor="w").pack(side="left")
-        scale = tk.Scale(
-            row, from_=low, to=high, orient="horizontal", variable=variable, resolution=resolution,
-            showvalue=False, bg=SURFACE, highlightthickness=0, troughcolor="#E5E7EB", bd=0,
-        )
-        scale.pack(side="left", fill="x", expand=True, padx=(4, 8))
-        shown = tk.StringVar()
-        box = tk.Frame(row, bg=SURFACE, highlightbackground=FIELD_BORDER, highlightthickness=1)
-        box.pack(side="right")
-        entry = tk.Entry(
-            box, textvariable=shown, font=("Consolas", 10), width=6, justify="right",
-            relief="flat", bd=0, bg=SURFACE, fg=TEXT, insertbackground=TEXT, highlightthickness=0,
-        )
-        entry.pack(padx=6, pady=3)
-
-        def format_value(value) -> str:
-            if float(resolution) == 1:
-                return str(int(round(float(value))))
-            return f"{float(value):g}"
-
-        def sync_from_var(*_args):
-            if self._editing_entry is entry:
-                return
-            try:
-                shown.set(format_value(variable.get()))
-            except (tk.TclError, TypeError, ValueError):
-                pass
-
-        def restore() -> None:
-            self._editing_entry = None
-            try:
-                shown.set(format_value(variable.get()))
-            except (tk.TclError, TypeError, ValueError):
-                shown.set(format_value(low))
-
-        def commit(_event=None):
-            raw = shown.get().strip().translate(str.maketrans("０１２３４５６７８９．－＋", "0123456789.-+"))
-            raw = raw.replace(",", "").replace("＋", "+")
-            if raw in {"", "+", "-", ".", "+.", "-."}:
-                restore()
-                return "break" if _event is not None and getattr(_event, "keysym", "") == "Return" else None
-            try:
-                number = float(raw)
-            except ValueError:
-                restore()
-                return "break" if _event is not None and getattr(_event, "keysym", "") == "Return" else None
-            if float(resolution) == 1:
-                number = int(round(number))
-            else:
-                steps = round(number / float(resolution))
-                number = round(steps * float(resolution), 5)
-            number = max(low, min(high, number))
-            self._editing_entry = None
-            try:
-                current = variable.get()
-            except (tk.TclError, TypeError, ValueError):
-                current = None
-            if current != number:
-                variable.set(number)
-            shown.set(format_value(number))
-            if _event is not None and getattr(_event, "keysym", "") == "Return":
-                self.win.focus_set()
-                return "break"
-            return None
-
-        def on_focus_in(_event=None):
-            self._editing_entry = entry
-            box.configure(highlightbackground=PRIMARY)
-            entry.select_range(0, "end")
-
-        def on_focus_out(event=None):
-            box.configure(highlightbackground=FIELD_BORDER)
-            commit(event)
-
-        def nudge(direction: int):
-            raw = shown.get().strip().translate(str.maketrans("０１２３４５６７８９．－＋", "0123456789.-+"))
-            try:
-                base = float(raw)
-            except ValueError:
-                try:
-                    base = float(variable.get())
-                except (tk.TclError, TypeError, ValueError):
-                    base = float(low)
-            if float(resolution) == 1:
-                number = int(round(base)) + direction
-            else:
-                number = round(base + direction * float(resolution), 5)
-            number = max(low, min(high, number))
-            self._editing_entry = entry
-            variable.set(number)
-            shown.set(format_value(number))
-            entry.select_range(0, "end")
-            return "break"
-
-        variable.trace_add("write", sync_from_var)
-        sync_from_var()
-        self._entry_commits[entry] = commit
-        entry.bind("<FocusIn>", on_focus_in)
-        entry.bind("<FocusOut>", on_focus_out)
-        entry.bind("<Return>", commit)
-        entry.bind("<KP_Enter>", commit)
-        entry.bind("<Escape>", lambda _e: (restore(), self.win.focus_set()))
-        entry.bind("<Up>", lambda _e: nudge(1))
-        entry.bind("<Down>", lambda _e: nudge(-1))
-
-    def _color_row(self, parent, title: str, variable: tk.StringVar) -> None:
-        row = tk.Frame(parent, bg=SURFACE)
-        row.pack(fill="x", pady=(8, 0))
-        tk.Label(row, text=title, font=(FONT, 9), bg=SURFACE, fg=MUTED, width=12, anchor="w").pack(side="left")
-        swatch = tk.Label(row, width=3, bg=variable.get(), highlightbackground=FIELD_BORDER, highlightthickness=1)
-        swatch.pack(side="left", padx=(0, 8))
-        Field(row, variable, font=("Consolas", 10)).pack(side="left", fill="x", expand=True)
-        chips = tk.Frame(parent, bg=SURFACE)
-        chips.pack(fill="x", pady=(4, 0))
-        tk.Label(chips, text="", font=(FONT, 9), bg=SURFACE, width=12).pack(side="left")
-        for color, label in _COLOR_CHIPS:
-            chip = tk.Label(chips, text=label, font=(FONT, 8), bg=color, fg="#111827" if color != "#000000" else "#FFFFFF",
-                            padx=8, pady=2, cursor="hand2", highlightbackground=FIELD_BORDER, highlightthickness=1)
-            chip.pack(side="left", padx=(0, 6))
-            chip.bind("<Button-1>", lambda _e, value=color: variable.set(value))
-
-        def paint(*_args):
-            color = variable.get().strip()
-            if re.fullmatch(r"#?[0-9A-Fa-f]{6}", color):
-                if not color.startswith("#"):
-                    color = f"#{color}"
-                try:
-                    swatch.configure(bg=color)
-                except tk.TclError:
-                    pass
-
-        variable.trace_add("write", paint)
-
-    def _paint_alignment(self) -> None:
-        current = int(self.alignment.get() or 2)
-        for code, btn in self._align_btns.items():
-            on = code == current
-            btn.configure(bg=PRIMARY if on else "#F3F4F6", fg="#FFFFFF" if on else TEXT)
-
-    def _commit_entry_if_click_outside(self, event) -> None:
-        entry = self._editing_entry
-        if entry is None:
-            return
-        widget = event.widget
-        if widget is entry:
-            return
-        commit = self._entry_commits.get(entry)
-        if commit is None:
-            return
-        commit()
-        try:
-            if self.win.focus_get() is entry:
-                self.win.focus_set()
-        except tk.TclError:
-            pass
-
-    def _current_style(self) -> SubtitleStyle:
-        font_name = _FONT_NAMES.get(self.font_label.get(), self.style.font_name)
-        return SubtitleStyle(
-            font_name=font_name,
-            font_size=self.font_size.get(),
-            bold=self.bold.get(),
-            italic=self.italic.get(),
-            primary_color=self.primary_color.get(),
-            outline_color=self.outline_color.get(),
-            outline=self.outline.get(),
-            shadow=self.shadow.get(),
-            alignment=self.alignment.get(),
-            offset_x=self.offset_x.get(),
-            offset_y=self.offset_y.get(),
-            pad_left=self.pad_left.get(),
-            pad_right=self.pad_right.get(),
-            pad_v=self.pad_v.get(),
-            wrap_width=self.wrap_width.get(),
-            wrap_auto=False,
-        ).clamp()
-
-    def _apply_style_to_form(self, style: SubtitleStyle) -> None:
-        current = style.clamp()
-        self._syncing = True
-        try:
-            self.font_label.set(_FONT_LABELS.get(current.font_name, current.font_name))
-            self.font_size.set(current.font_size)
-            self.bold.set(current.bold)
-            self.italic.set(current.italic)
-            self.primary_color.set(current.primary_color)
-            self.outline_color.set(current.outline_color)
-            self.outline.set(current.outline)
-            self.shadow.set(current.shadow)
-            self.alignment.set(current.alignment)
-            self.offset_x.set(current.offset_x)
-            self.offset_y.set(current.offset_y)
-            self.pad_left.set(current.pad_left)
-            self.pad_right.set(current.pad_right)
-            self.pad_v.set(current.pad_v)
-            self.wrap_width.set(current.wrap_width)
-        finally:
-            self._syncing = False
-        self._sync_wrap_hint()
-        self._schedule_preview()
-
-    def _sync_wrap_hint(self) -> None:
-        style = self._current_style()
-        width = wrap_width_for_style(style)
-        capacity = wrap_capacity_for_style(style)
-        hint = f"目前每行最多約 {width // 2} 字。安全區寬度大約可放 {capacity // 2} 字。"
-        if width < style.wrap_width:
-            hint += " 每行寬度已收到安全區能放下的範圍。"
-        self.wrap_hint.set(hint)
-
-    def _on_style_changed(self, *_args) -> None:
-        if self._syncing or self._closed:
-            return
-        self._sync_wrap_hint()
-        self._schedule_preview()
-
-    def _cue_time_text(self, seconds: float) -> str:
-        total = max(0, int(seconds))
-        minutes, secs = divmod(total, 60)
-        hours, minutes = divmod(minutes, 60)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
-
-    def _update_cue_label(self) -> None:
-        if not self.cues:
-            self.cue_label.set("")
-            return
-        cue = self.cues[self.cue_index]
-        extra = "    時間重疊，已錯開顯示" if getattr(self, "_overlap_here", False) else ""
-        self.cue_label.set(
-            f"第 {self.cue_index + 1} / {len(self.cues)} 句    {self._cue_time_text(cue.start)}"
-            f"    {cue_char_count(cue.text)} 字{extra}"
-        )
-
-    def _goto_cue(self, index: int, *, immediate: bool = True) -> None:
-        if not self.cues:
-            return
-        index = max(0, min(len(self.cues) - 1, int(index)))
-        changed = index != self.cue_index
-        self.cue_index = index
-        self._update_cue_label()
-        self._paint_timeline()
-        if not changed:
-            if immediate:
-                self._schedule_preview(immediate=True)
-            return
-        self._frame_key = None
-        self._schedule_preview(immediate=immediate)
-
-    def _shift_cue(self, delta: int) -> None:
-        self._goto_cue(self.cue_index + delta)
-
-    def _jump_longest_cue(self) -> None:
-        self._goto_cue(default_preview_cue_index(self.cues))
-
-    def _timeline_bounds(self) -> tuple[float, float, float]:
-        width = max(self.timeline.winfo_width(), 1)
-        pad = 10
-        usable = max(width - pad * 2, 1)
-        return pad, usable, width
-
-    def _timeline_span(self) -> tuple[float, float]:
-        if not self.cues:
-            return 0.0, 1.0
-        start = min(cue.start for cue in self.cues)
-        end = max(cue.end for cue in self.cues)
-        if end <= start:
-            end = start + 1.0
-        return start, end
-
-    def _cue_time_x(self, index: int) -> float:
-        pad, usable, _width = self._timeline_bounds()
-        start, end = self._timeline_span()
-        cue = self.cues[index]
-        ratio = (cue.start - start) / (end - start)
-        return pad + max(0.0, min(1.0, ratio)) * usable
-
-    def _cue_at_timeline_x(self, x: float) -> int:
-        if not self.cues:
-            return 0
-        pad, usable, _width = self._timeline_bounds()
-        start, end = self._timeline_span()
-        ratio = (float(x) - pad) / usable
-        stamp = start + max(0.0, min(1.0, ratio)) * (end - start)
-        best = 0
-        best_dist = abs(self.cues[0].start - stamp)
-        for index, cue in enumerate(self.cues):
-            dist = abs(cue.start - stamp)
-            if cue.start <= stamp <= cue.end:
-                dist = 0.0
-            if dist < best_dist:
-                best = index
-                best_dist = dist
-        return best
-
-    def _paint_timeline(self) -> None:
-        if self._closed or not hasattr(self, "timeline"):
-            return
-        canvas = self.timeline
-        canvas.delete("all")
-        pad, usable, width = self._timeline_bounds()
-        height = max(canvas.winfo_height(), 34)
-        mid = height // 2
-        canvas.create_line(pad, mid, pad + usable, mid, fill="#4B5563", width=4, capstyle="round")
-        if not self.cues:
-            return
-        current_x = self._cue_time_x(self.cue_index)
-        canvas.create_line(pad, mid, current_x, mid, fill=PRIMARY, width=4, capstyle="round")
-        if len(self.cues) <= 240:
-            for index in range(len(self.cues)):
-                x = self._cue_time_x(index)
-                canvas.create_line(x, mid - 5, x, mid + 5, fill="#9CA3AF")
-        canvas.create_oval(current_x - 6, mid - 6, current_x + 6, mid + 6, fill="#FFFFFF", outline=PRIMARY, width=2)
-        canvas.create_text(
-            pad, height - 2, text=self._cue_time_text(self._timeline_span()[0]),
-            fill="#9CA3AF", font=(FONT, 7), anchor="sw",
-        )
-        canvas.create_text(
-            pad + usable, height - 2, text=self._cue_time_text(self._timeline_span()[1]),
-            fill="#9CA3AF", font=(FONT, 7), anchor="se",
-        )
-
-    def _ensure_tip_win(self) -> None:
-        if self._tip_win is not None:
-            try:
-                if self._tip_win.winfo_exists():
-                    return
-            except tk.TclError:
-                pass
-        tip = tk.Toplevel(self.win)
-        tip.withdraw()
-        tip.overrideredirect(True)
-        tip.attributes("-topmost", True)
-        label = tk.Label(
-            tip, text="", font=(FONT, 8), bg="#111827", fg="#F9FAFB",
-            padx=8, pady=3, highlightbackground="#4B5563", highlightthickness=1,
-        )
-        label.pack()
-        self._tip_win = tip
-        self._tip_label = label
-
-    def _show_timeline_tip(self, event, index: int) -> None:
-        if not self.cues:
-            return
-        cue = self.cues[index]
-        text = f"第 {index + 1} 句  {self._cue_time_text(cue.start)} – {self._cue_time_text(cue.end)}"
-        self._ensure_tip_win()
-        self._tip_label.configure(text=text)
-        x = self.timeline.winfo_rootx() + int(event.x) + 12
-        y = self.timeline.winfo_rooty() + int(event.y) + 18
-        self._tip_win.geometry(f"+{x}+{y}")
-        self._tip_win.deiconify()
-        self._tip_win.lift()
-        self._tip_index = index
-
-    def _hide_timeline_tip(self, _event=None) -> None:
-        if self._timeline_dragging:
-            return
-        if self._tip_win is not None:
-            try:
-                self._tip_win.withdraw()
-            except tk.TclError:
-                pass
-        self._tip_index = None
-
-    def _on_timeline_hover(self, event) -> None:
-        if not self.cues:
-            return
-        self._show_timeline_tip(event, self._cue_at_timeline_x(event.x))
-
-    def _on_timeline_press(self, event) -> None:
-        if not self.cues:
-            return
-        self._timeline_dragging = True
-        index = self._cue_at_timeline_x(event.x)
-        self._show_timeline_tip(event, index)
-        self._goto_cue(index, immediate=False)
-
-    def _on_timeline_drag(self, event) -> None:
-        if not self.cues:
-            return
-        index = self._cue_at_timeline_x(event.x)
-        self._show_timeline_tip(event, index)
-        self._goto_cue(index, immediate=False)
-
-    def _on_timeline_release(self, event) -> None:
-        self._timeline_dragging = False
-        if self.cues:
-            index = self._cue_at_timeline_x(event.x)
-            self._goto_cue(index, immediate=True)
-            self._show_timeline_tip(event, index)
-
-    def _schedule_preview(self, immediate: bool = False) -> None:
-        if self._closed:
-            return
-        if self._after_id is not None:
-            try:
-                self.win.after_cancel(self._after_id)
-            except tk.TclError:
-                pass
-            self._after_id = None
-        delay = 40 if immediate else 280
-        self._after_id = self.win.after(delay, self._start_preview)
-
-    def _start_preview(self) -> None:
-        self._after_id = None
-        if self._closed:
-            return
-        self._job += 1
-        job = self._job
-        style = self._current_style()
-        cue_index = self.cue_index
-        frame_key = (str(self.media), cue_index)
-        frame_path = self._work / f"frame_{cue_index}.png"
-        self.status.set("正在更新預覽…")
-
-        dest = self._work / f"preview_{job}.png"
-
-        def worker():
-            try:
-                with self._render_lock:
-                    info = render_subtitle_preview(
-                        self.media, self.subtitle, style, cue_index, dest, frame_path=frame_path,
-                    )
-                error = None
-            except Exception as exc:
-                info = None
-                error = str(exc)
-
-            def apply():
-                if self._closed or job != self._job:
-                    return
-                if error:
-                    self.status.set(f"預覽失敗：{error}")
-                    return
-                self._frame_key = frame_key
-                self._preview_path = dest
-                self.cues = load_preview_cues(self.subtitle, style)
-                self.cue_index = info["index"]
-                self._overlap_here = bool(info.get("overlap_here"))
-                self._update_cue_label()
-                self._paint_timeline()
-                self._draw_preview()
-                if self._overlap_here:
-                    self.status.set("這句和另一句時間重疊，預覽會把同時出現的句子錯開顯示。")
-                else:
-                    self.status.set("調整參數後會自動更新預覽。儲存並套用後，下次開啟仍會沿用。")
-
-            try:
-                self.win.after(0, apply)
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _enable_window_maximize(self) -> None:
-        self.win.resizable(True, True)
-        self.win.update_idletasks()
-        try:
-            hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
-            gwl_style = -16
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, gwl_style)
-            style |= 0x00010000 | 0x00020000 | 0x00040000  # maximize, minimize, thick frame
-            ctypes.windll.user32.SetWindowLongW(hwnd, gwl_style, style)
-            ctypes.windll.user32.SetWindowPos(
-                hwnd, 0, 0, 0, 0, 0,
-                0x0001 | 0x0002 | 0x0004 | 0x0020,  # nosize, nomove, nozorder, framechanged
-            )
-        except Exception:
-            pass
-
-    def _preview_fit_scale(self, image: tk.PhotoImage) -> float:
-        canvas_w = max(self.canvas.winfo_width(), 1)
-        canvas_h = max(self.canvas.winfo_height(), 1)
-        return min(canvas_w / max(image.width(), 1), canvas_h / max(image.height(), 1))
-
-    def _scale_photo(self, image: tk.PhotoImage, scale: float) -> tk.PhotoImage:
-        if abs(scale - 1.0) < 0.02:
-            return image
-        best_z, best_s, best_err = 1, 1, abs(scale - 1.0)
-        for denom in range(1, 9):
-            numer = max(1, int(round(scale * denom)))
-            err = abs(scale - numer / denom)
-            if err < best_err - 1e-6 or (abs(err - best_err) < 1e-6 and numer + denom < best_z + best_s):
-                best_z, best_s, best_err = numer, denom, err
-        scaled = image
-        if best_z != 1:
-            scaled = scaled.zoom(best_z, best_z)
-        if best_s != 1:
-            scaled = scaled.subsample(best_s, best_s)
-        return scaled
-
-    def _clamp_preview_pan(self, image_w: int, image_h: int) -> None:
-        canvas_w = max(self.canvas.winfo_width(), 1)
-        canvas_h = max(self.canvas.winfo_height(), 1)
-        max_x = max(0, (image_w - canvas_w) // 2)
-        max_y = max(0, (image_h - canvas_h) // 2)
-        self._pan_x = max(-max_x, min(max_x, self._pan_x))
-        self._pan_y = max(-max_y, min(max_y, self._pan_y))
-
-    def _nudge_preview_zoom(self, direction: int) -> None:
-        step = 0.25
-        self._zoom = max(0.5, min(4.0, round((self._zoom + direction * step) * 100) / 100))
-        if self._zoom <= 1.0:
-            self._pan_x = 0
-            self._pan_y = 0
-        self._draw_preview()
-
-    def _reset_preview_zoom(self) -> None:
-        self._zoom = 1.0
-        self._pan_x = 0
-        self._pan_y = 0
-        self._draw_preview()
-
-    def _on_preview_wheel(self, event) -> str:
-        self._nudge_preview_zoom(1 if event.delta > 0 else -1)
-        return "break"
-
-    def _on_preview_pan_start(self, event) -> None:
-        self._pan_drag = (event.x, event.y, self._pan_x, self._pan_y)
-
-    def _on_preview_pan_move(self, event) -> None:
-        if self._pan_drag is None or self._zoom <= 1.0:
-            return
-        start_x, start_y, pan_x, pan_y = self._pan_drag
-        self._pan_x = pan_x + (event.x - start_x)
-        self._pan_y = pan_y + (event.y - start_y)
-        self._draw_preview()
-
-    def _on_preview_pan_end(self, _event=None) -> None:
-        self._pan_drag = None
-
-    def _draw_preview(self) -> None:
-        if self._closed or not self._preview_path.is_file():
-            return
-        try:
-            source = tk.PhotoImage(file=str(self._preview_path))
-        except tk.TclError:
-            return
-        self._src_photo = source
-        canvas_w = max(self.canvas.winfo_width(), 1)
-        canvas_h = max(self.canvas.winfo_height(), 1)
-        scale = self._preview_fit_scale(source) * self._zoom
-        if source.width() * scale > 3840:
-            scale = 3840 / source.width()
-        image = self._scale_photo(source, scale)
-        self._photo = image
-        self._clamp_preview_pan(image.width(), image.height())
-        self.zoom_label.set(f"{int(round(self._zoom * 100))}%")
-        self.canvas.delete("all")
-        self.canvas.create_image(
-            canvas_w // 2 + self._pan_x,
-            canvas_h // 2 + self._pan_y,
-            image=image,
-        )
-        self._draw_safe_mask(image)
-
-    def _draw_safe_mask(self, image: tk.PhotoImage) -> None:
-        if not self.show_safe_mask.get():
-            return
-        canvas_w = max(self.canvas.winfo_width(), 1)
-        canvas_h = max(self.canvas.winfo_height(), 1)
-        image_w = max(image.width(), 1)
-        image_h = max(image.height(), 1)
-        origin_x = canvas_w // 2 + self._pan_x - image_w // 2
-        origin_y = canvas_h // 2 + self._pan_y - image_h // 2
-        left, right, top, bottom = subtitle_safe_box_pixels(self._current_style(), image_w, image_h)
-        x1 = origin_x + left
-        x2 = origin_x + right
-        y1 = origin_y + top
-        y2 = origin_y + bottom
-        image_right = origin_x + image_w
-        image_bottom = origin_y + image_h
-        shade = {"fill": "#020617", "stipple": "gray50", "outline": "", "width": 0}
-        self.canvas.create_rectangle(origin_x, origin_y, image_right, y1, **shade)
-        self.canvas.create_rectangle(origin_x, y2, image_right, image_bottom, **shade)
-        self.canvas.create_rectangle(origin_x, y1, x1, y2, **shade)
-        self.canvas.create_rectangle(x2, y1, image_right, y2, **shade)
-        self.canvas.create_rectangle(x1, y1, x2, y2, outline="#FDE68A", width=2)
-
-    def _refresh_presets(self) -> None:
-        names = [item["name"] for item in list_subtitle_presets()]
-        self.preset_combo.configure(values=names)
-        if self.preset_name.get() not in names:
-            self.preset_name.set(names[0] if names else "")
-
-    def _apply_preset(self) -> None:
-        name = self.preset_name.get().strip()
-        for item in list_subtitle_presets():
-            if item["name"] == name:
-                self._apply_style_to_form(SubtitleStyle.from_dict(item["style"]))
-                self.status.set(f"已套用組合「{name}」。若要下次開啟也用這組，請再按「儲存並套用」。")
-                return
-        messagebox.showinfo("提示", "請先選擇一組已儲存的設定。", parent=self.win)
-
-    def _save_preset(self) -> None:
-        name = simpledialog.askstring("儲存成組合", "請輸入這組字幕設定的名稱：", parent=self.win)
-        if name is None:
-            return
-        try:
-            save_subtitle_preset(name, self._current_style())
-        except RuntimeError as exc:
-            messagebox.showwarning("提示", str(exc), parent=self.win)
-            return
-        self.preset_name.set(name.strip())
-        self._refresh_presets()
-        self.status.set(f"已儲存組合「{name.strip()}」。")
-
-    def _delete_preset(self) -> None:
-        name = self.preset_name.get().strip()
-        if not name:
-            messagebox.showinfo("提示", "目前沒有可刪除的組合。", parent=self.win)
-            return
-        if not messagebox.askyesno("刪除組合", f"要刪除「{name}」嗎？", parent=self.win):
-            return
-        delete_subtitle_preset(name)
-        self._refresh_presets()
-        self.status.set(f"已刪除組合「{name}」。")
-
-    def _restore_saved(self) -> None:
-        self._apply_style_to_form(load_subtitle_style())
-        self.status.set("已還原成目前儲存的預設。")
-
-    def _save_default(self) -> None:
-        saved = save_subtitle_style(self._current_style())
-        self.on_saved(saved)
-        self.status.set("已儲存並套用。下次開啟程式會沿用這組字幕設定。")
-
-    def focus(self) -> None:
-        try:
-            self.win.deiconify()
-            self.win.lift()
-            self.win.focus_force()
-        except tk.TclError:
-            pass
-
-    def close(self) -> None:
-        self._closed = True
-        if self._tip_win is not None:
-            try:
-                self._tip_win.destroy()
-            except tk.TclError:
-                pass
-            self._tip_win = None
-        if self._after_id is not None:
-            try:
-                self.win.after_cancel(self._after_id)
-            except tk.TclError:
-                pass
-        try:
-            self.win.destroy()
-        except tk.TclError:
-            pass
-        for path in self._work.glob("*"):
-            path.unlink(missing_ok=True)
-        try:
-            self._work.rmdir()
-        except OSError:
-            pass
-
 
 class App:
     def __init__(self, root: tk.Tk):
@@ -1710,15 +806,15 @@ class App:
         download_page, download_form, download_scroll = self._make_page()
         whisper_page, whisper_form, whisper_scroll = self._make_page()
         translate_page, translate_form, translate_scroll = self._make_page()
-        mux_page, mux_form, mux_scroll = self._make_page()
+        edit_page, edit_form, edit_scroll = self._make_page()
         self.pages["download"] = download_page
         self.pages["whisper"] = whisper_page
         self.pages["translate"] = translate_page
-        self.pages["mux"] = mux_page
+        self.pages["edit"] = edit_page
         self._build_download(download_page, download_form, download_scroll)
         self._build_whisper(whisper_page, whisper_form, whisper_scroll)
         self._build_translate(translate_page, translate_form, translate_scroll)
-        self._build_mux(mux_page, mux_form, mux_scroll)
+        self._build_edit(edit_page, edit_form, edit_scroll)
         self.stepbar.select("download")
         self._fit_initial_window()
 
@@ -1726,14 +822,14 @@ class App:
         self.dl_pause = threading.Event()
         self.whisper_stop = threading.Event()
         self.translate_stop = threading.Event()
-        self.mux_stop = threading.Event()
+        self.edit_stop = threading.Event()
         self.dl_last = DEFAULT_DOWNLOADS
         self.whisper_last = DEFAULT_DOWNLOADS
         self.translate_last = DEFAULT_DOWNLOADS
-        self.mux_last = DEFAULT_DOWNLOADS
-        self._busy = {"dl": False, "whisper": False, "translate": False, "mux": False}
+        self.edit_last = DEFAULT_DOWNLOADS
+        self._busy = {"dl": False, "whisper": False, "translate": False, "edit": False}
         self._auth_dialog: AuthDialog | None = None
-        self._subtitle_dialog: SubtitlePreviewDialog | None = None
+        self._edit_dialog: EditDialog | None = None
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._start_update_check()
 
@@ -1781,9 +877,9 @@ class App:
         if self._auth_dialog is not None:
             self._auth_dialog.close()
             self._auth_dialog = None
-        if self._subtitle_dialog is not None:
-            self._subtitle_dialog.close()
-            self._subtitle_dialog = None
+        if self._edit_dialog is not None:
+            self._edit_dialog.close()
+            self._edit_dialog = None
         if self._update_dialog is not None:
             try:
                 if self._update_dialog.win.winfo_exists():
@@ -2202,7 +1298,7 @@ class App:
         )
         for line in (
             "3. 等 AI 交出雙語字幕後，把檔案存下來。若它拆成多個檔，再回到這裡合併。",
-            "4. 存好或合併後的字幕，再到第四步封入影片。",
+            "4. 存好或合併後的字幕，再到第四步剪輯，按「輸出全片」把字幕壓進影片。需要剪片段時再開剪輯視窗。",
         ):
             tk.Label(
                 guide, text=line, font=(FONT, 9), bg=SURFACE, fg=TEXT,
@@ -2288,50 +1384,45 @@ class App:
         scroll.pack(fill="both", expand=True)
         scroll.bind_wheel()
 
-    def _build_mux(self, page, form, scroll):
+    def _build_edit(self, page, form, scroll):
         tk.Label(
             form,
-            text="這個步驟會把字幕燒進畫面，產出一支看得到字幕的 MP4。若是聲音檔，會做成黑底影片。",
+            text="這個步驟會把所選字幕完整燒進畫面，產出一支看得到字幕的 MP4。若是聲音檔，會做成黑底影片。需要剪片段或改字幕時，再開剪輯視窗。",
             font=(FONT, 10), bg=BG, fg="#4B5563", anchor="w", justify="left", wraplength=860,
         ).pack(anchor="w", pady=(0, 8))
         media = section(form, "影片或聲音")
-        self.mux_media = tk.StringVar()
-        self.mux_media.trace_add("write", lambda *_: self._sync_mux_preview())
-        self._entry_row(media, self.mux_media, "選擇檔案", self._choose_mux_media, font=("Consolas", 11))
+        self.edit_media = tk.StringVar()
+        self.edit_media.trace_add("write", lambda *_: self._sync_edit_fields())
+        self._entry_row(media, self.edit_media, "選擇檔案", self._choose_edit_media, font=("Consolas", 11))
 
-        srt = section(form, "字幕檔")
-        self.mux_srt = tk.StringVar()
-        self.mux_srt.trace_add("write", lambda *_: self._sync_mux_preview())
-        self._entry_row(srt, self.mux_srt, "選擇字幕", self._choose_mux_srt, font=("Consolas", 11))
+        srt = section(
+            form, "字幕檔",
+            "輸出全片時需要字幕。剪輯視窗裡也可以不選字幕，只剪影片。",
+        )
+        self.edit_srt = tk.StringVar()
+        self.edit_srt.trace_add("write", lambda *_: self._sync_edit_output_name())
+        self._entry_row(srt, self.edit_srt, "選擇字幕", self._choose_edit_srt, font=("Consolas", 11))
 
-        size = section(form, "成品大小")
-        self.mux_size = tk.StringVar(value=dict(BURN_SIZE_CHOICES)["source"])
-        choice_chips(size, self.mux_size, [label for _, label in BURN_SIZE_CHOICES]).pack(anchor="w")
+        size = section(form, "成品大小", "把字幕壓進影片時使用。預設會把位元率控制在原片附近。")
+        self.edit_size = tk.StringVar(value=dict(BURN_SIZE_CHOICES)["source"])
+        choice_chips(size, self.edit_size, [label for _, label in BURN_SIZE_CHOICES]).pack(anchor="w")
         name_row = tk.Frame(size, bg=SURFACE)
         name_row.pack(fill="x", pady=(10, 0))
         tk.Label(name_row, text="輸出檔名", font=(FONT, 10), bg=SURFACE, fg=TEXT, anchor="w").pack(side="left")
-        self.mux_name = tk.StringVar()
-        self._mux_name_auto = ""
-        Field(name_row, self.mux_name).pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.edit_name = tk.StringVar()
+        self._edit_name_auto = ""
+        Field(name_row, self.edit_name).pack(side="left", fill="x", expand=True, padx=(8, 8))
         tk.Label(name_row, text=".mp4", font=(FONT, 11, "bold"), bg=SURFACE, fg=TEXT).pack(side="left")
 
-        style_box = section(
-            form, "字幕樣式",
-            "可預覽字體、位置、留白與換行。儲存後會成為下次開啟的預設。",
+        hint = section(
+            form, "剪輯視窗",
+            "打開後上方是預覽，下方是影軌。右側選單有「字幕」和「字幕設定」，一次只打開其中一項。字幕可改句子、拆句、合併、平移時間；字幕設定會在同一視窗右側調整字體、位置、留白與換行，左邊預覽立刻更新。輸出剪輯時會先問資料夾和檔名，預設是「檔名-剪輯」；若已有同名檔，會改成檔名(1)、檔名(2)。有字幕時可勾選是否把字幕壓進影片，預設會壓進去。",
         )
-        self.mux_style_summary = tk.StringVar(value="")
-        style_row = tk.Frame(style_box, bg=SURFACE)
-        style_row.pack(fill="x", pady=(8, 0))
-        tk.Label(
-            style_row, textvariable=self.mux_style_summary, font=(FONT, 9), bg=SURFACE, fg=TEXT,
-            anchor="w", justify="left", wraplength=680,
-        ).pack(side="left", fill="x", expand=True)
-        Btn(style_row, "預覽與設定字幕", command=self._open_subtitle_preview, compact=True).pack(side="right", padx=(8, 0))
-        self._refresh_mux_style_summary()
+        Btn(hint, "開啟剪輯視窗", command=self._open_edit_dialog, compact=True).pack(anchor="w", pady=(8, 0))
 
-        self.mux_status, self.mux_log = self._log_box(form)
-        self.mux_start, self.mux_stop_btn, _pause = self._actions(
-            page, "開始封入", self.start_mux, self._stop_mux, lambda: self._open(self.mux_last), self.mux_status,
+        self.edit_status, self.edit_log = self._log_box(form)
+        self.edit_start, self.edit_stop_btn, _pause = self._actions(
+            page, "輸出全片", self.start_full_export, self._stop_edit, lambda: self._open(self.edit_last), self.edit_status,
         )
         scroll.pack(fill="both", expand=True)
         scroll.bind_wheel()
@@ -2371,15 +1462,6 @@ class App:
         if selected:
             self.whisper_source.set(selected)
 
-    def _choose_mux_media(self):
-        selected = filedialog.askopenfilename(initialdir=str(self.mux_last), filetypes=MUX_MEDIA_TYPES)
-        if not selected:
-            return
-        self.mux_media.set(selected)
-        self.mux_last = Path(selected).parent
-        if not self.mux_srt.get().strip():
-            self.mux_srt.set(str(self._guess_subtitle(Path(selected))))
-
     def _guess_subtitle(self, media: Path) -> str:
         names = [
             media.with_name(media.stem + ".zh-TW.srt"),
@@ -2392,26 +1474,122 @@ class App:
                 return str(candidate)
         return ""
 
-    def _choose_mux_srt(self):
-        selected = filedialog.askopenfilename(initialdir=str(self.mux_last), filetypes=SRT_TYPES)
+    def _choose_edit_media(self):
+        selected = filedialog.askopenfilename(initialdir=str(self.edit_last), filetypes=MUX_MEDIA_TYPES)
+        if not selected:
+            return
+        self.edit_media.set(selected)
+        self.edit_last = Path(selected).parent
+        if not self.edit_srt.get().strip():
+            guessed = self._guess_subtitle(Path(selected))
+            if guessed:
+                self.edit_srt.set(guessed)
+
+    def _choose_edit_srt(self):
+        selected = filedialog.askopenfilename(initialdir=str(self.edit_last), filetypes=SRT_TYPES)
         if selected:
-            self.mux_srt.set(selected)
-            self.mux_last = Path(selected).parent
+            self.edit_srt.set(selected)
+            self.edit_last = Path(selected).parent
 
+    def _sync_edit_fields(self):
+        self._sync_edit_subtitle()
+        self._sync_edit_output_name()
 
-    def _refresh_mux_style_summary(self) -> None:
-        if hasattr(self, "mux_style_summary"):
-            self.mux_style_summary.set(self.mux_style.summary())
+    def _sync_edit_subtitle(self):
+        raw = self.edit_media.get().strip().strip('"')
+        if not raw or self.edit_srt.get().strip():
+            return
+        guessed = self._guess_subtitle(Path(raw))
+        if guessed:
+            self.edit_srt.set(guessed)
+
+    def _sync_edit_output_name(self):
+        if not hasattr(self, "edit_name"):
+            return
+        raw = self.edit_media.get().strip().strip('"')
+        srt_raw = self.edit_srt.get().strip().strip('"')
+        srt_path = Path(srt_raw) if srt_raw else None
+        stem = mux_output_stem(Path(raw), srt_path) if raw else ""
+        current = self.edit_name.get().strip()
+        if current and current != self._edit_name_auto:
+            return
+        self._edit_name_auto = stem
+        if current != stem:
+            self.edit_name.set(stem)
+
+    def _open_edit_dialog(self) -> None:
+        media_raw = self.edit_media.get().strip().strip('"')
+        srt_raw = self.edit_srt.get().strip().strip('"')
+        if not media_raw:
+            messagebox.showwarning("提示", "請先選擇要剪輯的影片或聲音檔。")
+            return
+        media = Path(media_raw)
+        if not media.exists():
+            messagebox.showwarning("提示", f"找不到影片或聲音檔：\n{media}")
+            return
+        subtitle = Path(srt_raw) if srt_raw else None
+        if subtitle is not None and not subtitle.exists():
+            messagebox.showwarning("提示", f"找不到字幕檔：\n{subtitle}")
+            return
+        if self._edit_dialog is not None:
+            try:
+                if self._edit_dialog.win.winfo_exists():
+                    self._edit_dialog.focus()
+                    return
+            except tk.TclError:
+                pass
+            self._edit_dialog = None
+        try:
+            self._edit_dialog = EditDialog(
+                self.root, media, subtitle, self._on_edit_exported,
+                style_getter=lambda: self.mux_style,
+                size_getter=lambda: self.edit_size.get(),
+                on_style_saved=self._on_subtitle_style_saved,
+            )
+        except Exception as exc:
+            self._edit_dialog = None
+            messagebox.showwarning("提示", str(exc))
+            return
+        self.edit_last = media.parent
+        self.edit_status.set("剪輯視窗已開啟。")
+        self.edit_log.insert("end", f"已開啟剪輯：{media.name}\n")
+        self.edit_log.see("end")
+
+    def _stop_edit(self) -> None:
+        if self._busy.get("edit"):
+            self.edit_stop.set()
+            self.edit_status.set("正在停止，請稍候...")
+            return
+        if self._edit_dialog is not None:
+            try:
+                if self._edit_dialog.win.winfo_exists():
+                    self._edit_dialog._stop_export()
+                    return
+            except tk.TclError:
+                pass
+        self.edit_status.set("目前沒有正在輸出的影片。")
+
+    def _on_edit_exported(self, media: Path | None, subtitle: Path | None) -> None:
+        if media is not None:
+            self.edit_media.set(str(media))
+            self.edit_last = media.parent
+            self.edit_log.insert("end", f"剪輯影片：{media}\n")
+        if subtitle is not None:
+            self.edit_srt.set(str(subtitle))
+            self.edit_last = subtitle.parent
+            self.edit_log.insert("end", f"剪輯字幕：{subtitle}\n")
+        self.edit_log.see("end")
+        self.edit_status.set("剪輯結果已另存。")
+
 
     def _on_subtitle_style_saved(self, style: SubtitleStyle) -> None:
         self.mux_style = style.clamp()
-        self._refresh_mux_style_summary()
 
-    def _open_subtitle_preview(self) -> None:
-        media_raw = self.mux_media.get().strip().strip('"')
-        srt_raw = self.mux_srt.get().strip().strip('"')
+    def start_full_export(self) -> None:
+        media_raw = self.edit_media.get().strip().strip('"')
+        srt_raw = self.edit_srt.get().strip().strip('"')
         if not media_raw or not srt_raw:
-            messagebox.showwarning("提示", "請先選擇影片（或 MP3）和字幕檔，才能預覽字幕樣式。")
+            messagebox.showwarning("提示", "請先選擇影片（或 MP3）和字幕檔。")
             return
         media = Path(media_raw)
         subtitle = Path(srt_raw)
@@ -2421,33 +1599,29 @@ class App:
         if not subtitle.exists():
             messagebox.showwarning("提示", f"找不到字幕檔：\n{subtitle}")
             return
-        if self._subtitle_dialog is not None:
-            try:
-                if self._subtitle_dialog.win.winfo_exists():
-                    self._subtitle_dialog.focus()
-                    return
-            except tk.TclError:
-                pass
-            self._subtitle_dialog = None
-        try:
-            self._subtitle_dialog = SubtitlePreviewDialog(
-                self.root, media, subtitle, self.mux_style, self._on_subtitle_style_saved,
-            )
-        except Exception as exc:
-            self._subtitle_dialog = None
-            messagebox.showwarning("提示", str(exc))
-
-    def _sync_mux_preview(self):
-        raw = self.mux_media.get().strip().strip('"')
-        srt_raw = self.mux_srt.get().strip().strip('"')
-        srt_path = Path(srt_raw) if srt_raw else None
-        stem = mux_output_stem(Path(raw), srt_path) if raw else ""
-        current = self.mux_name.get().strip()
-        if current and current != self._mux_name_auto:
+        output_stem = safe_output_stem(self.edit_name.get())
+        if not output_stem:
+            messagebox.showwarning("提示", "請填輸出檔名。")
             return
-        self._mux_name_auto = stem
-        if current != stem:
-            self.mux_name.set(stem)
+        size = match_burn_size(self.edit_size.get())
+        style = self.mux_style.clamp()
+        dest = next_available_path(media.with_name(output_stem + ".mp4"))
+        report = self._report(self.edit_status, self.edit_log)
+
+        def worker():
+            try:
+                if dest.name != output_stem + ".mp4":
+                    report(f"同名檔已存在，改存成 {dest.name}")
+                output = mux_subtitle(
+                    media, subtitle, report, self.edit_stop, size=size, style=style, dest=dest,
+                )
+                self.edit_last = output.parent
+                report(f"完成：{output.name}")
+                self._finish_ok("完成", "已儲存：\n" + str(output))
+            except Exception as exc:
+                self._watch_stop(exc, report)
+
+        self._run("edit", worker, self.edit_start, self.edit_stop_btn, self.edit_stop, "輸出中...", "輸出全片")
 
     def _choose_subtitle(self):
         selected = filedialog.askopenfilename(initialdir=str(DEFAULT_DOWNLOADS), filetypes=TEXT_TYPES)
@@ -2594,8 +1768,8 @@ class App:
         self.tr_log.insert("end", f"輸出檔案：{out_path}\n")
         self.tr_log.see("end")
         self.tr_status.set(summary)
-        if not self.mux_srt.get().strip():
-            self.mux_srt.set(str(out_path))
+        if not self.edit_srt.get().strip():
+            self.edit_srt.set(str(out_path))
         lines = [
             f"{i}. {p.name}（{lbl} 起，{cnt} 段）" if cnt else f"{i}. {p.name}（未偵測到 SRT 段落，已略過）"
             for i, (p, lbl, cnt) in enumerate(ordered_details, 1)
@@ -2614,12 +1788,14 @@ class App:
             self.whisper_source.set(str(whisper_path))
             self.whisper_last = whisper_path.parent
         if mux_path:
-            self.mux_media.set(str(mux_path))
-            self.mux_last = mux_path.parent
+            self.edit_media.set(str(mux_path))
+            self.edit_last = mux_path.parent
 
     def _apply_transcribed_srt(self, srt_path: Path):
         self.tr_path.set(str(srt_path))
         self.translate_last = srt_path.parent
+        if not self.edit_srt.get().strip():
+            self.edit_srt.set(str(srt_path))
 
     def _open(self, path: Path):
         try:
@@ -2676,10 +1852,6 @@ class App:
     def _stop_translate(self):
         self.translate_stop.set()
         self.tr_status.set("正在停止，請稍候...")
-
-    def _stop_mux(self):
-        self.mux_stop.set()
-        self.mux_status.set("正在停止，請稍候...")
 
     def start_download(self):
         url = self.dl_url.get().strip()
@@ -2903,36 +2075,6 @@ class App:
             "translate", worker, self.tr_start, self.tr_stop_btn, self.translate_stop,
             "翻譯中...", "開始翻譯", restore=self._sync_translate_mode,
         )
-
-    def start_mux(self):
-        media_raw = self.mux_media.get().strip().strip('"')
-        srt_raw = self.mux_srt.get().strip().strip('"')
-        if not media_raw or not srt_raw:
-            messagebox.showwarning("提示", "請先選擇影片（或 MP3）和字幕檔。")
-            return
-        media = Path(media_raw)
-        subtitle = Path(srt_raw)
-        output_stem = safe_output_stem(self.mux_name.get())
-        if not output_stem:
-            messagebox.showwarning("提示", "請填輸出檔名。")
-            return
-        size = match_burn_size(self.mux_size.get())
-        style = self.mux_style.clamp()
-        report = self._report(self.mux_status, self.mux_log)
-
-        def worker():
-            try:
-                output = mux_subtitle(
-                    media, subtitle, report, self.mux_stop, size=size, output_stem=output_stem, style=style,
-                )
-                self.mux_last = output.parent
-                report(f"完成：{output.name}")
-                self._finish_ok("完成", "已儲存：\n" + str(output))
-            except Exception as exc:
-                self._watch_stop(exc, report)
-
-        self._run("mux", worker, self.mux_start, self.mux_stop_btn, self.mux_stop, "封裝中...", "開始封入")
-
 
 if __name__ == "__main__":
     enable_dpi()
