@@ -1605,6 +1605,13 @@ class App:
             return
         size = match_burn_size(self.edit_size.get())
         style = self.mux_style.clamp()
+        dialog = self._edit_dialog
+        if dialog is not None:
+            try:
+                if dialog.win.winfo_exists():
+                    style = dialog._burn_style().clamp()
+            except tk.TclError:
+                pass
         dest = next_available_path(media.with_name(output_stem + ".mp4"))
         report = self._report(self.edit_status, self.edit_log)
 

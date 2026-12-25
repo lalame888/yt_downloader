@@ -476,6 +476,7 @@ class EditDialog:
         self._time_syncing = False
         self._cue_fields_loading = False
         self._cue_edit_open = False
+        self._follow_playback = True
 
         self._build_ui()
         self._refresh_keep_label()
@@ -488,9 +489,7 @@ class EditDialog:
         self.cue_text.configure(undo=True, maxundo=-1, autoseparators=True)
         self._prepare_field_undo(self.win)
         self._bind_shortcuts()
-        if self._player_ok:
-            self.status.set("點選影軌上的片段後可刪除或復原。滾輪縮放影軌。")
-        else:
+        if not self._player_ok:
             self.status.set(self.player.error or "無法即時播放，改以逐張畫面預覽。")
         self._show_still()
         self._tick_preview()
@@ -567,6 +566,7 @@ class EditDialog:
         self.canvas = tk.Canvas(self.preview_box, bg="#070B12", highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _e: self._draw_preview())
+        self._bind_preview_style_drag(self.canvas)
 
         transport = tk.Frame(main, bg=ED_CARD, highlightbackground=_ED_LINE, highlightthickness=1)
         transport.pack(fill="x", pady=(10, 0))
@@ -642,6 +642,18 @@ class EditDialog:
         self.side_hint.pack(anchor="w", pady=(4, 8))
 
         list_card = section(wrap, "句子", dark=True)
+        title = list_card.winfo_children()[0]
+        title.pack_forget()
+        head = tk.Frame(list_card, bg=ED_CARD)
+        head.pack(fill="x")
+        tk.Label(head, text="句子", font=(FONT, 11, "bold"), bg=ED_CARD, fg=_ED_TEXT, anchor="w").pack(side="left")
+        title.destroy()
+        self.follow_btn = DarkBtn(
+            head, "", command=self._toggle_follow_playback, size=28,
+            painter=self._paint_follow_icon, tooltip="取消跟隨播放",
+        )
+        self.follow_btn.pack(side="right")
+        self._refresh_follow_btn()
         list_box = tk.Frame(list_card, bg=ED_FIELD, highlightbackground=_ED_LINE, highlightthickness=1)
         list_box.pack(fill="both", expand=True, pady=(8, 0))
         scroll = ttk.Scrollbar(list_box, style="Editor.Vertical.TScrollbar")
@@ -670,13 +682,26 @@ class EditDialog:
         start_row = tk.Frame(edit_card, bg=ED_CARD)
         start_row.pack(fill="x", pady=(8, 0))
         tk.Label(start_row, text="開始", font=(FONT, 9), bg=ED_CARD, fg=_ED_MUTED, width=4, anchor="w").pack(side="left")
+        self.stamp_start_btn = DarkBtn(
+            start_row, "", command=lambda: self._stamp_cue("start"), size=32,
+            painter=self._paint_stamp_start, tooltip="開始設為播放位置",
+        )
+        self.stamp_start_btn.pack(side="right", padx=(6, 0))
         self.cue_start_field = Field(start_row, self.cue_start, font=("Consolas", 10), dark=True)
         self.cue_start_field.pack(side="left", fill="x", expand=True, padx=(6, 0))
         end_row = tk.Frame(edit_card, bg=ED_CARD)
         end_row.pack(fill="x", pady=(6, 0))
         tk.Label(end_row, text="結束", font=(FONT, 9), bg=ED_CARD, fg=_ED_MUTED, width=4, anchor="w").pack(side="left")
+        self.stamp_end_btn = DarkBtn(
+            end_row, "", command=lambda: self._stamp_cue("end"), size=32,
+            painter=self._paint_stamp_end, tooltip="結束設為播放位置",
+        )
+        self.stamp_end_btn.pack(side="right", padx=(6, 0))
         self.cue_end_field = Field(end_row, self.cue_end, font=("Consolas", 10), dark=True)
         self.cue_end_field.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.cue_start_field.bind("<Configure>", self._sync_stamp_btn_size, add="+")
+        self.cue_end_field.bind("<Configure>", self._sync_stamp_btn_size, add="+")
+        start_row.after_idle(self._sync_stamp_btn_size)
         for field in (self.cue_start_field, self.cue_end_field):
             field.entry.bind("<FocusIn>", self._on_cue_time_focus_in, add="+")
             field.entry.bind("<ButtonRelease-1>", self._on_cue_time_click, add="+")
@@ -698,16 +723,15 @@ class EditDialog:
 
         row = tk.Frame(edit_card, bg=ED_CARD)
         row.pack(fill="x", pady=(8, 0))
-        _dark_btn(row, "用播放位置拆開", command=self._split_cue).pack(side="left")
-        row2 = tk.Frame(edit_card, bg=ED_CARD)
-        row2.pack(fill="x", pady=(6, 0))
-        _dark_btn(row2, "和下一句合併", command=self._merge_cue).pack(side="left")
-        _dark_btn(row2, "刪除這一句", command=self._delete_cue, variant="danger").pack(side="left", padx=(6, 0))
-        row3 = tk.Frame(edit_card, bg=ED_CARD)
-        row3.pack(fill="x", pady=(6, 0))
-        _dark_btn(row3, "開始＝播放位置", command=lambda: self._stamp_cue("start")).pack(side="left")
-        _dark_btn(row3, "結束＝播放位置", command=lambda: self._stamp_cue("end")).pack(side="left", padx=(6, 0))
-
+        self.split_btn = _dark_btn(row, "拆句", command=self._split_cue, tooltip="在播放位置拆成兩句")
+        self.split_btn.pack(side="left")
+        _dark_btn(row, "合併", command=self._merge_cue, tooltip="和下一句合成一句").pack(side="left", padx=(6, 0))
+        self.delete_cue_btn = DarkBtn(
+            row, "", command=self._delete_cue, variant="danger", size=28,
+            painter=self._paint_delete_icon, tooltip="刪除這一句",
+        )
+        self.delete_cue_btn.pack(side="right")
+        row.after_idle(self._sync_delete_cue_btn_size)
         shift_card = section(edit_body, "整份平移", "正值往後、負值往前，單位是秒。", wraplength=300, dark=True)
         self._shift_hint = getattr(shift_card, "_hint_label", None)
         shift_row = tk.Frame(shift_card, bg=ED_CARD)
@@ -899,6 +923,43 @@ class EditDialog:
         if self.on_style_saved is not None:
             self.on_style_saved(style)
 
+    def _bind_preview_style_drag(self, canvas: tk.Canvas) -> None:
+        canvas.bind("<ButtonPress-1>", lambda event, target=canvas: self._on_preview_style_press(event, target))
+        canvas.bind("<B1-Motion>", lambda event, target=canvas: self._on_preview_style_drag(event, target))
+        canvas.bind("<ButtonRelease-1>", lambda event, target=canvas: self._on_preview_style_release(event, target))
+        canvas.bind("<Motion>", lambda event, target=canvas: self._on_preview_style_motion(event, target))
+
+    def _style_drag_ready(self) -> bool:
+        return bool(self._style_open and self.style_panel is not None and not self.style_panel._closed)
+
+    def _on_preview_style_press(self, event, canvas: tk.Canvas):
+        if not self._style_drag_ready():
+            return None
+        if self.style_panel.preview_press(canvas, event.x, event.y):
+            return "break"
+        return None
+
+    def _on_preview_style_drag(self, event, canvas: tk.Canvas):
+        if not self._style_drag_ready():
+            return None
+        if self.style_panel.preview_drag(canvas, event.x, event.y):
+            return "break"
+        return None
+
+    def _on_preview_style_release(self, event, canvas: tk.Canvas):
+        if self.style_panel is None:
+            return None
+        if self.style_panel.preview_release():
+            return "break"
+        return None
+
+    def _on_preview_style_motion(self, event, canvas: tk.Canvas):
+        if not self._style_drag_ready():
+            canvas.configure(cursor="")
+            return None
+        canvas.configure(cursor=self.style_panel.preview_cursor(canvas, event.x, event.y))
+        return None
+
     def _resize_for_panel(self) -> None:
         self.win.update_idletasks()
         left, top, right, bottom = work_area()
@@ -944,6 +1005,9 @@ class EditDialog:
             if not messagebox.askyesno("剪輯尚未完成", "正在輸出剪輯。要停止並關閉嗎？", parent=self.win):
                 return
             self._stop_export.set()
+        if self.style_panel is not None and self.style_panel.is_dirty():
+            if not messagebox.askyesno("字幕樣式尚未儲存", "關閉後會回到上次儲存的字幕樣式。要關閉嗎？", parent=self.win):
+                return
         self._closed = True
         self._playing = False
         if self._play_job is not None:
@@ -976,6 +1040,14 @@ class EditDialog:
         except (tk.TclError, RuntimeError):
             pass
 
+    def _current_style_dict(self) -> dict | None:
+        if self.style_panel is None:
+            return None
+        try:
+            return self.style_panel.current_style().to_dict()
+        except (tk.TclError, TypeError, ValueError):
+            return None
+
     def _edit_state(self) -> tuple:
         copied = [Cue(cue.start, cue.end, cue.text, cue.translated) for cue in self.cues]
         return (
@@ -985,14 +1057,27 @@ class EditDialog:
             self.cue_index,
             self.clip_index,
             self.drop_index,
+            self._current_style_dict(),
         )
 
+    def _snapshot_style(self, previous_style: dict | None) -> None:
+        state = list(self._edit_state())
+        if previous_style is not None:
+            state[-1] = previous_style
+        self._undo.append(tuple(state))
+        if len(self._undo) > 40:
+            self._undo.pop(0)
+        self._redo.clear()
+
     def _apply_edit_state(self, state: tuple) -> None:
-        clips, drops, cues, index, clip_index, drop_index = state
+        clips, drops, cues, index, clip_index, drop_index = state[:6]
+        style = state[6] if len(state) > 6 else None
         self._set_clips(clips, clip_index, drops, drop_index)
         self.cues = cues
         self.cue_index = index if cues else -1
         self._cue_edit_open = False
+        if style is not None and self.style_panel is not None:
+            self.style_panel.apply_style_dict(style)
         self._refresh_keep_label()
         self._reload_cue_list()
         self._show_cue_fields()
@@ -1098,6 +1183,8 @@ class EditDialog:
         self._refresh_mark_label()
 
     def _split_at_playhead(self) -> None:
+        if clip_index_at(self.clips, self.playhead) is None:
+            return
         try:
             self._snapshot()
             clips = split_clip_at(self.clips, self.playhead, self.duration)
@@ -1785,6 +1872,7 @@ class EditDialog:
         canvas = tk.Canvas(preview_box, bg="#070B12", highlightthickness=0, bd=0)
         canvas.pack(fill="both", expand=True)
         canvas.bind("<Configure>", lambda _e: self._draw_preview())
+        self._bind_preview_style_drag(canvas)
         win.protocol("WM_DELETE_WINDOW", self._close_preview_window)
         self._preview_win = win
         self._preview_canvas = canvas
@@ -2066,8 +2154,84 @@ class EditDialog:
             self._show_cue_fields()
         self._seek(self.cues[self.cue_index].start)
 
+    def _toggle_follow_playback(self) -> None:
+        self._follow_playback = not self._follow_playback
+        self._refresh_follow_btn()
+        if self._follow_playback:
+            self._sync_cue_to_playhead()
+
+    def _refresh_follow_btn(self) -> None:
+        btn = getattr(self, "follow_btn", None)
+        if btn is None:
+            return
+        if self._follow_playback:
+            btn.configure(variant="primary", tooltip="取消跟隨播放", painter=self._paint_follow_icon)
+        else:
+            btn.configure(variant="secondary", tooltip="跟隨播放", painter=self._paint_follow_icon)
+
+    def _sync_stamp_btn_size(self, _event=None) -> None:
+        field = getattr(self, "cue_start_field", None)
+        if field is None:
+            return
+        try:
+            height = int(field.winfo_height())
+        except tk.TclError:
+            return
+        if height <= 1:
+            return
+        for btn in (getattr(self, "stamp_start_btn", None), getattr(self, "stamp_end_btn", None)):
+            if btn is None:
+                continue
+            if int(getattr(btn, "_size", 0) or 0) != height:
+                btn.set_size(height)
+
+    def _paint_stamp_start(self, canvas, width, height, fg) -> None:
+        cx, cy = width / 2, height / 2
+        canvas.create_line(cx - 7, cy - 8, cx - 7, cy + 8, fill=fg, width=2)
+        canvas.create_rectangle(cx - 7, cy - 4, cx + 8, cy + 4, outline=fg, width=2)
+
+    def _paint_stamp_end(self, canvas, width, height, fg) -> None:
+        cx, cy = width / 2, height / 2
+        canvas.create_line(cx + 7, cy - 8, cx + 7, cy + 8, fill=fg, width=2)
+        canvas.create_rectangle(cx - 8, cy - 4, cx + 7, cy + 4, outline=fg, width=2)
+
+    def _sync_delete_cue_btn_size(self) -> None:
+        btn = getattr(self, "split_btn", None)
+        trash = getattr(self, "delete_cue_btn", None)
+        if btn is None or trash is None:
+            return
+        try:
+            height = int(btn.winfo_height())
+        except tk.TclError:
+            return
+        if height <= 1:
+            return
+        if int(getattr(trash, "_size", 0) or 0) != height:
+            trash.set_size(height)
+
+    def _paint_delete_icon(self, canvas, width, height, fg) -> None:
+        cx, cy = width / 2, height / 2
+        canvas.create_line(cx - 7, cy - 5, cx + 7, cy - 5, fill=fg, width=2)
+        canvas.create_line(cx - 3, cy - 8, cx + 3, cy - 8, fill=fg, width=2)
+        canvas.create_line(cx - 3, cy - 8, cx - 3, cy - 5, fill=fg, width=2)
+        canvas.create_line(cx + 3, cy - 8, cx + 3, cy - 5, fill=fg, width=2)
+        canvas.create_rectangle(cx - 6, cy - 4, cx + 6, cy + 8, outline=fg, width=2)
+        canvas.create_line(cx - 2, cy - 1, cx - 2, cy + 5, fill=fg, width=1)
+        canvas.create_line(cx + 2, cy - 1, cx + 2, cy + 5, fill=fg, width=1)
+
+    def _paint_follow_icon(self, canvas, width, height, fg) -> None:
+        cx, cy = width / 2, height / 2
+        if self._follow_playback:
+            canvas.create_oval(cx - 9, cy - 5, cx - 1, cy + 5, outline=fg, width=2)
+            canvas.create_oval(cx + 1, cy - 5, cx + 9, cy + 5, outline=fg, width=2)
+            canvas.create_line(cx - 3, cy, cx + 3, cy, fill=fg, width=2)
+            return
+        canvas.create_oval(cx - 10, cy - 5, cx - 3, cy + 5, outline=fg, width=2)
+        canvas.create_oval(cx + 3, cy - 5, cx + 10, cy + 5, outline=fg, width=2)
+        canvas.create_line(cx - 2, cy - 6, cx + 2, cy + 6, fill=fg, width=2)
+
     def _sync_cue_to_playhead(self) -> None:
-        if not self.cues:
+        if not self.cues or not self._follow_playback:
             return
         if self._cue_covers(self.cue_index, self.playhead):
             return
@@ -2342,6 +2506,12 @@ class EditDialog:
         self.status.set("正在停止輸出…")
 
     def _burn_style(self):
+        panel = self.style_panel
+        if panel is not None and not getattr(panel, "_closed", False):
+            try:
+                return panel.current_style()
+            except (tk.TclError, TypeError, ValueError):
+                pass
         if self.style_getter is not None:
             return self.style_getter()
         return load_subtitle_style()

@@ -224,14 +224,27 @@ _AUDIO_PREVIEW_SIZE = (1280, 720)
 
 SUBTITLE_FONTS = (
     ("Microsoft JhengHei", "微軟正黑體"),
+    ("Microsoft JhengHei UI", "微軟正黑體 UI"),
     ("Microsoft YaHei", "微軟雅黑"),
-    ("Yu Gothic UI", "Yu Gothic UI"),
-    ("Meiryo", "Meiryo"),
-    ("MS Gothic", "MS Gothic"),
+    ("Microsoft YaHei UI", "微軟雅黑 UI"),
+    ("PMingLiU", "新細明體"),
+    ("MingLiU", "細明體"),
     ("DFKai-SB", "標楷體"),
     ("KaiTi", "楷體"),
+    ("Noto Sans TC", "Noto Sans TC"),
+    ("Noto Serif TC", "Noto Serif TC"),
+    ("Yu Gothic UI", "Yu Gothic UI"),
+    ("Yu Gothic", "Yu Gothic"),
+    ("Yu Mincho", "Yu Mincho"),
+    ("Meiryo", "Meiryo"),
+    ("MS Gothic", "MS Gothic"),
+    ("MS PGothic", "MS PGothic"),
+    ("MS Mincho", "MS Mincho"),
+    ("Noto Sans JP", "Noto Sans JP"),
     ("Arial", "Arial"),
     ("Segoe UI", "Segoe UI"),
+    ("Tahoma", "Tahoma"),
+    ("Verdana", "Verdana"),
 )
 
 SUBTITLE_ALIGNMENTS = (
@@ -269,6 +282,9 @@ class SubtitleStyle:
     pad_v: int = 42
     wrap_width: int = 52
     wrap_auto: bool = False
+    line_spacing: int = 8
+    box: bool = False
+    box_color: str = "#000000"
 
     def clamp(self) -> "SubtitleStyle":
         fonts = {name for name, _label in SUBTITLE_FONTS}
@@ -291,6 +307,9 @@ class SubtitleStyle:
             pad_v=_clamp_int(self.pad_v, 0, 400, 42),
             wrap_width=_clamp_int(self.wrap_width, 12, 120, 52),
             wrap_auto=bool(self.wrap_auto),
+            line_spacing=_clamp_int(self.line_spacing, 0, 40, 8),
+            box=bool(self.box),
+            box_color=_normalize_hex(self.box_color, "#000000"),
         )
 
     def to_dict(self) -> dict:
@@ -381,6 +400,42 @@ def save_subtitle_style(style: SubtitleStyle) -> SubtitleStyle:
     return saved
 
 
+_RECENT_COLOR_LIMIT = 8
+
+
+def _clean_recent_colors(rows) -> list[str]:
+    colors: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(rows, list):
+        return colors
+    for item in rows:
+        color = _normalize_hex(str(item), "")
+        if not color or color in seen:
+            continue
+        seen.add(color)
+        colors.append(color)
+        if len(colors) >= _RECENT_COLOR_LIMIT:
+            break
+    return colors
+
+
+def load_recent_subtitle_colors() -> list[str]:
+    return _clean_recent_colors(_read_settings().get("subtitle_recent_colors"))
+
+
+def remember_subtitle_color(color: str) -> list[str]:
+    normalized = _normalize_hex(color, "")
+    current = load_recent_subtitle_colors()
+    if not normalized:
+        return current
+    colors = [normalized] + [item for item in current if item != normalized]
+    colors = colors[:_RECENT_COLOR_LIMIT]
+    data = _read_settings()
+    data["subtitle_recent_colors"] = colors
+    _write_settings(data)
+    return colors
+
+
 def list_subtitle_presets() -> list[dict]:
     rows = _read_settings().get("subtitle_presets")
     if not isinstance(rows, list):
@@ -424,14 +479,27 @@ def delete_subtitle_preset(name: str) -> list[dict]:
 # libass 實際畫出來的中日文字寬，相對字級的比例。微軟正黑體這類字型會比字級窄。
 _FONT_CJK_SCALE = {
     "Microsoft JhengHei": 0.76,
+    "Microsoft JhengHei UI": 0.76,
     "Microsoft YaHei": 0.77,
+    "Microsoft YaHei UI": 0.77,
+    "PMingLiU": 1.0,
+    "MingLiU": 1.0,
     "Yu Gothic UI": 0.76,
+    "Yu Gothic": 0.76,
+    "Yu Mincho": 1.0,
     "Meiryo": 0.68,
     "MS Gothic": 1.0,
+    "MS PGothic": 1.0,
+    "MS Mincho": 1.0,
     "DFKai-SB": 1.0,
     "KaiTi": 1.0,
+    "Noto Sans TC": 0.92,
+    "Noto Serif TC": 0.96,
+    "Noto Sans JP": 0.92,
     "Arial": 1.0,
     "Segoe UI": 1.0,
+    "Tahoma": 1.0,
+    "Verdana": 1.0,
 }
 
 
@@ -614,10 +682,15 @@ def _ass_style_line(style: SubtitleStyle) -> str:
     current = style.clamp()
     bold = -1 if current.bold else 0
     italic = -1 if current.italic else 0
+    border = 3 if current.box else 1
+    outline = current.outline if current.outline > 0 else (4.0 if current.box else 0.0)
+    outline_color = current.box_color if current.box else current.outline_color
+    back_color = current.box_color if current.box else "#000000"
+    back_alpha = "00" if current.box else "64"
     return (
         f"Style: Default,{_ass_font_name(current.font_name)},{current.font_size},"
-        f"{_hex_to_ass(current.primary_color)},&H000000FF,{_hex_to_ass(current.outline_color)},&H64000000,"
-        f"{bold},{italic},0,0,100,100,0,0,1,{current.outline:g},{current.shadow:g},"
+        f"{_hex_to_ass(current.primary_color)},&H000000FF,{_hex_to_ass(outline_color)},{_hex_to_ass(back_color, back_alpha)},"
+        f"{bold},{italic},0,0,100,100,0,0,{border},{outline:g},{current.shadow:g},"
         f"{current.alignment},{current.pad_left},{current.pad_right},{current.pad_v},1"
     )
 
@@ -639,14 +712,21 @@ def count_subtitle_overlaps(cues: list[Cue]) -> int:
     return count
 
 
+def _effective_outline(style: SubtitleStyle) -> float:
+    current = style.clamp()
+    if current.outline > 0:
+        return current.outline
+    return 4.0 if current.box else 0.0
+
+
 def _cue_block_height(style: SubtitleStyle, text: str) -> float:
     """依字級、行數、外框和陰影估算一句字幕實際佔的高度，再留出錯開空隙。"""
     current = style.clamp()
     lines = max(1, len([line for line in (text or "").split("\n") if line.strip()]))
-    outline = max(current.outline, 0.0)
+    outline = _effective_outline(current)
     shadow = max(current.shadow, 0.0)
     line_h = current.font_size + outline * 2 + shadow
-    leading = current.font_size * 0.22
+    leading = float(current.line_spacing)
     gap = max(10.0, current.font_size * 0.32)
     return lines * line_h + max(0, lines - 1) * leading + gap
 
@@ -691,6 +771,36 @@ def _dialogue_line(style: SubtitleStyle, start: float, end: float, pos_x: int, p
     return f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{tagged}"
 
 
+def _line_step(style: SubtitleStyle) -> float:
+    current = style.clamp()
+    return current.font_size + current.line_spacing + _effective_outline(current) * 2 + current.shadow
+
+
+def _dialogue_lines(
+    style: SubtitleStyle, start: float, end: float, pos_x: int, pos_y: int, text: str,
+) -> list[str]:
+    current = style.clamp()
+    lines = [line for line in (text or "").split("\n") if line.strip()]
+    if not lines:
+        return []
+    if len(lines) == 1:
+        return [_dialogue_line(current, start, end, pos_x, pos_y, _ass_text(lines[0]))]
+    step = _line_step(current)
+    row = (current.alignment - 1) // 3
+    count = len(lines)
+    events: list[str] = []
+    for index, line in enumerate(lines):
+        if row == 2:
+            y = pos_y + index * step
+        elif row == 1:
+            y = pos_y + (index - (count - 1) / 2.0) * step
+        else:
+            y = pos_y - (count - 1 - index) * step
+        y = int(round(min(max(y, 8), _PLAY_RES_Y - 8)))
+        events.append(_dialogue_line(current, start, end, pos_x, y, _ass_text(line)))
+    return events
+
+
 def _stacked_dialogues(cues: list[Cue], style: SubtitleStyle) -> list[str]:
     current = style.clamp()
     pos_x, pos_y = _style_anchor(current)
@@ -713,7 +823,7 @@ def _stacked_dialogues(cues: list[Cue], style: SubtitleStyle) -> list[str]:
                 continue
             stamp = (start + end) / 2
             y = _stacked_y(current, cues, index, stamp, pos_y)
-            events.append(_dialogue_line(current, start, end, pos_x, y, body))
+            events.extend(_dialogue_lines(current, start, end, pos_x, y, cue.text))
     return events
 
 
@@ -728,7 +838,7 @@ def _preview_dialogues(cues: list[Cue], style: SubtitleStyle, stamp: float) -> l
         if not body:
             continue
         y = _stacked_y(current, cues, index, stamp, pos_y)
-        events.append(_dialogue_line(current, 0.0, 5.0, pos_x, y, body))
+        events.extend(_dialogue_lines(current, 0.0, 5.0, pos_x, y, cue.text))
     return events
 
 

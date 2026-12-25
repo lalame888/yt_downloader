@@ -27,6 +27,7 @@ ED_TEXT = "#E5E7EB"
 ED_MUTED = "#94A3B8"
 ED_TAB = "#1B2430"
 ED_HOVER = "#243041"
+_TOOLTIP_DELAY_MS = 180
 
 STEPS = (
     ("download", "1", "下載"),
@@ -265,7 +266,7 @@ class Btn(tk.Label):
         self._cancel_tooltip_job()
         if not self._tooltip:
             return
-        self._tip_job = self.after(400, self._show_tooltip)
+        self._tip_job = self.after(_TOOLTIP_DELAY_MS, self._show_tooltip)
 
     def _cancel_tooltip_job(self) -> None:
         if self._tip_job is None:
@@ -358,7 +359,7 @@ class DarkBtn(tk.Canvas):
 
     def __init__(
         self, parent, text, command=None, variant="secondary", compact=True, state="normal",
-        tooltip=None,
+        tooltip=None, size=None, painter=None,
     ):
         self._parent_bg = _widget_bg(parent)
         super().__init__(parent, highlightthickness=0, bd=0, bg=self._parent_bg, cursor="hand2")
@@ -372,6 +373,8 @@ class DarkBtn(tk.Canvas):
         self._tip_job = None
         self._text = str(text)
         self._compact = bool(compact)
+        self._size = int(size) if size else None
+        self._painter = painter
         weight = "bold" if variant == "primary" else "normal"
         self._font = (FONT, 9 if compact else 10, weight)
         self._radius = 8
@@ -391,7 +394,14 @@ class DarkBtn(tk.Canvas):
         if not self._tooltip:
             self._hide_tooltip()
 
+    def set_size(self, size: int | None) -> None:
+        self._size = int(size) if size else None
+        self._resize()
+
     def _measure(self) -> tuple[int, int]:
+        if self._size:
+            side = max(int(self._size), 24)
+            return side, side
         font = tkfont.Font(font=self._font)
         pad_x = 12 if self._compact else 16
         pad_y = 7 if self._compact else 8
@@ -429,7 +439,7 @@ class DarkBtn(tk.Canvas):
         self._cancel_tooltip_job()
         if not self._tooltip:
             return
-        self._tip_job = self.after(400, self._show_tooltip)
+        self._tip_job = self.after(_TOOLTIP_DELAY_MS, self._show_tooltip)
 
     def _cancel_tooltip_job(self) -> None:
         if self._tip_job is None:
@@ -512,7 +522,10 @@ class DarkBtn(tk.Canvas):
             _round_points(1, 1, width - 2, height - 2, self._radius),
             fill=bg, outline=border, width=1, smooth=True,
         )
-        self.create_text(width / 2, height / 2, text=self._text, fill=fg, font=self._font)
+        if callable(self._painter):
+            self._painter(self, width, height, fg)
+        else:
+            self.create_text(width / 2, height / 2, text=self._text, fill=fg, font=self._font)
 
     def configure(self, cnf=None, **kw):
         if cnf is None and not kw:
@@ -523,12 +536,21 @@ class DarkBtn(tk.Canvas):
             self._command = kw.pop("command")
         if "tooltip" in kw:
             self.set_tooltip(kw.pop("tooltip"))
+        if "painter" in kw:
+            self._painter = kw.pop("painter")
+        if "variant" in kw:
+            variant = str(kw.pop("variant") or "secondary")
+            self._spec = _BTN_SPEC_DARK.get(variant, _BTN_SPEC_DARK["secondary"])
+        if "size" in kw:
+            size = kw.pop("size")
+            self._size = int(size) if size else None
         text = kw.pop("text", None)
         state = kw.pop("state", None)
         if kw:
             super().configure(**kw)
         if text is not None:
             self._text = str(text)
+        if text is not None or self._size:
             self._resize()
         if state is not None:
             self._state = str(state)
@@ -571,7 +593,7 @@ class Check(tk.Frame):
         self._hover = False
         self._pressed = False
         scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
-        self._box = max(16, round(16 * scale))
+        self._box = max(18, round(18 * scale))
         self.mark = tk.Canvas(
             self, width=self._box, height=self._box, bg=bg,
             highlightthickness=0, bd=0,
@@ -735,6 +757,11 @@ class DarkCombo(tk.Frame):
         self.combo.pack(fill="both", expand=True, padx=1, pady=1)
         self.combo.bind("<FocusIn>", lambda _e: self.configure(highlightbackground="#3B82F6"), add="+")
         self.combo.bind("<FocusOut>", lambda _e: self.configure(highlightbackground=ED_LINE), add="+")
+        self._item_hover = None
+        self._hover_listbox = None
+        self._hover_popdown = None
+        self._hover_label = None
+        self._hover_bound = False
 
     def configure(self, cnf=None, **kw):
         if cnf is None and not kw:
@@ -761,6 +788,124 @@ class DarkCombo(tk.Frame):
 
     def bind(self, sequence=None, func=None, add=None):
         return self.combo.bind(sequence, func, add)
+
+    def set_item_hover(self, callback) -> None:
+        self._item_hover = callback
+        if callback is None:
+            return
+        for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<Down>", "<Alt-Down>", "<F4>", "<space>"):
+            self.combo.bind(sequence, self._schedule_popdown_hover, add="+")
+
+    def _schedule_popdown_hover(self, _event=None) -> None:
+        if self._item_hover is None:
+            return
+        self.after(1, self._bind_popdown_hover)
+        self.after(40, self._bind_popdown_hover)
+
+    def _wrap_popdown_widget(self, master, path: str, cls):
+        try:
+            return master.nametowidget(path)
+        except KeyError:
+            widget = object.__new__(cls)
+            widget.master = master
+            widget.tk = master.tk
+            widget._w = str(path)
+            widget.children = {}
+            widget._name = str(path).rsplit(".", 1)[-1]
+            widget._tclCommands = []
+            master.children[widget._name] = widget
+            return widget
+
+    def _bind_popdown_hover(self) -> None:
+        if self._item_hover is None or not self.winfo_exists():
+            return
+        combo = self.combo
+        try:
+            popdown_name = str(combo.tk.call("ttk::combobox::PopdownWindow", combo._w))
+            if not int(combo.tk.call("winfo", "exists", popdown_name)):
+                return
+            if not int(combo.tk.call("winfo", "ismapped", popdown_name)):
+                return
+            popdown = self._wrap_popdown_widget(combo, popdown_name, tk.Toplevel)
+            frame = self._wrap_popdown_widget(popdown, f"{popdown_name}.f", tk.Frame)
+            listbox = self._wrap_popdown_widget(frame, f"{popdown_name}.f.l", tk.Listbox)
+        except (tk.TclError, KeyError, TypeError, ValueError):
+            return
+        self._hover_popdown = popdown
+        if getattr(self._hover_listbox, "_w", None) == getattr(listbox, "_w", None) and getattr(self, "_hover_bound", False):
+            return
+        self._hover_listbox = listbox
+        self._hover_bound = True
+        listbox.bind("<Motion>", self._on_list_motion, add="+")
+        listbox.bind("<Leave>", self._on_list_leave, add="+")
+        for sequence in ("<Up>", "<Down>", "<Prior>", "<Next>", "<Home>", "<End>"):
+            listbox.bind(sequence, self._on_list_key, add="+")
+        popdown.bind("<Unmap>", self._on_popdown_unmap, add="+")
+
+    def _on_list_motion(self, event) -> None:
+        if self._item_hover is None:
+            return
+        listbox = event.widget if hasattr(event.widget, "nearest") else self._hover_listbox
+        if listbox is None:
+            return
+        try:
+            index = int(listbox.nearest(event.y))
+            box = listbox.bbox(index)
+            label = listbox.get(index)
+        except (tk.TclError, TypeError, ValueError):
+            return
+        if not box:
+            return
+        _x, y, _w, height = box
+        if event.y < y or event.y > y + height:
+            return
+        if label == self._hover_label:
+            return
+        self._hover_label = label
+        self._item_hover(label)
+
+    def _on_list_leave(self, _event=None) -> None:
+        popdown = self._hover_popdown
+        if popdown is not None:
+            try:
+                px, py = popdown.winfo_pointerxy()
+                left, top = popdown.winfo_rootx(), popdown.winfo_rooty()
+                right = left + popdown.winfo_width()
+                bottom = top + popdown.winfo_height()
+                if left <= px <= right and top <= py <= bottom:
+                    return
+            except tk.TclError:
+                pass
+        self._end_item_hover()
+
+    def _on_list_key(self, _event=None) -> None:
+        self.after_idle(self._preview_active_item)
+
+    def _preview_active_item(self) -> None:
+        if self._item_hover is None:
+            return
+        listbox = self._hover_listbox
+        if listbox is None:
+            return
+        try:
+            if not listbox.winfo_ismapped():
+                return
+            index = int(listbox.index("active"))
+            label = listbox.get(index)
+        except (tk.TclError, TypeError, ValueError):
+            return
+        if label == self._hover_label:
+            return
+        self._hover_label = label
+        self._item_hover(label)
+
+    def _on_popdown_unmap(self, _event=None) -> None:
+        self.after_idle(self._end_item_hover)
+
+    def _end_item_hover(self) -> None:
+        self._hover_label = None
+        if self._item_hover is not None:
+            self._item_hover(None)
 
 
 class DarkScale(tk.Canvas):
